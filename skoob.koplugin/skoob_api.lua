@@ -277,6 +277,21 @@ local function isSkoobHost(host)
     return h == "skoob.com.br" or h:match("%.skoob%.com%.br$") ~= nil
 end
 
+local function extractDirectToken(trimmed)
+    for _, param in ipairs({ "emailToken", "token" }) do
+        local val = trimmed:match("[?&#]" .. param .. "=([^&#%s]+)")
+        if val and val ~= "" then
+            return url.unescape(val)
+        end
+    end
+
+    local auth_tok = trimmed:match("^skoob://request%-auth/([%w%-_%.]+)")
+    if auth_tok and auth_tok ~= "" then
+        return auth_tok
+    end
+    return nil
+end
+
 function Api.extractEmailToken(raw)
     if type(raw) ~= "string" then
         return nil
@@ -286,10 +301,17 @@ function Api.extractEmailToken(raw)
         return nil
     end
 
-    for _, param in ipairs({ "emailToken", "token" }) do
-        local val = trimmed:match("[?&#]" .. param .. "=([^&#%s]+)")
-        if val and val ~= "" then
-            return url.unescape(val)
+    local direct = extractDirectToken(trimmed)
+    if direct then
+        return direct
+    end
+
+    local link_param = trimmed:match("[?&#]link=([^&#%s]+)")
+    if link_param and link_param ~= "" then
+        local decoded = url.unescape(link_param):gsub("^%s+", ""):gsub("%s+$", "")
+        local nested = extractDirectToken(decoded)
+        if nested then
+            return nested
         end
     end
 

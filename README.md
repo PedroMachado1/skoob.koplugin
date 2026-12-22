@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-KOReader-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Version](https://img.shields.io/badge/version-2.1.0-black.svg)
+![Version](https://img.shields.io/badge/version-2.1.1-black.svg)
 
 > **Disclaimer / Aviso:** Unofficial community plugin. Not affiliated with, endorsed by, or sponsored by Skoob.
 > Plugin comunitário não oficial. Sem vínculo, endosso ou patrocínio do Skoob.

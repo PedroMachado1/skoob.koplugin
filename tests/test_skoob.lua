@@ -786,7 +786,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.1.0", "_meta version")
+assert_eq(meta.version, "2.1.1", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -1570,6 +1570,10 @@ assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/login?emailToken=" .. F
 assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/login?foo=1&emailToken=" .. FAKE_HEX .. "&bar=2"), FAKE_HEX, "extract emailToken middle param")
 assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/login#emailToken=" .. FAKE_HEX), FAKE_HEX, "extract emailToken fragment")
 assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/login?token=" .. FAKE_HEX), FAKE_HEX, "extract token fallback query")
+assert_eq(Api.extractEmailToken("skoob://request-auth/" .. FAKE_HEX), FAKE_HEX, "extract skoob request-auth deeplink")
+assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/sso?link=skoob%3A%2F%2Frequest-auth%2F" .. FAKE_HEX), FAKE_HEX, "extract nested sso link deeplink")
+assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/sso?link=https%3A%2F%2Fskoob.com.br%2Fpt%2Flogin%3FemailToken%3D" .. FAKE_HEX), FAKE_HEX, "extract nested sso emailToken url")
+assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/sso?link=skoob%3A%2F%2Fother%2F" .. FAKE_HEX), nil, "reject unrelated nested deeplink")
 assert_eq(Api.extractEmailToken("  " .. FAKE_HEX .. "  "), FAKE_HEX, "extract raw trimmed hex token")
 assert_eq(Api.extractEmailToken("https://url1043.skoob.com.br/ls/click?upn=abc123"), nil, "sendgrid redirect url returns nil without resolving")
 assert_eq(Api.extractEmailToken(""), nil, "empty token returns nil")
