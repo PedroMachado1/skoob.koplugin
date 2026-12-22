@@ -63,7 +63,7 @@ function Api:clearBackoff()
     self.settings:clearUnreachable()
 end
 
-function Api:performHttp(endpoint, method, headers, payload, timeout)
+function Api:performHttp(endpoint, method, headers, payload, timeout, options)
     local parsed = url.parse(endpoint)
     if not parsed then
         return nil, nil, "invalid_url"
@@ -79,20 +79,24 @@ function Api:performHttp(endpoint, method, headers, payload, timeout)
     local total = timeout and timeout.total or TOTAL_TIMEOUT
 
     socketutil:set_timeout(block, total)
-    local ok, result, code = pcall(requester, {
+    local req = {
         url = endpoint,
         method = method,
         headers = headers,
         source = payload and ltn12.source.string(payload) or nil,
         sink = socketutil.table_sink(sink),
-    })
+    }
+    if options ~= nil and options.redirect ~= nil then
+        req.redirect = options.redirect
+    end
+    local ok, result, code, resp_headers = pcall(requester, req)
     socketutil:reset_timeout()
 
     if not ok or result == nil then
         return nil, nil, tostring(code or result or "network_error")
     end
 
-    return table.concat(sink), tonumber(code), nil
+    return table.concat(sink), tonumber(code), nil, resp_headers
 end
 
 function Api:rawRequest(method, path, body, query, auth_token, timeout, options)
@@ -252,10 +256,123 @@ function Api:authedRequest(method, path, body, query, timeout, options)
     return data, req_status, req_err
 end
 
+local function findHeader(headers, name)
+    if type(headers) ~= "table" then
+        return nil
+    end
+    local target = name:lower()
+    for k, v in pairs(headers) do
+        if type(k) == "string" and k:lower() == target and type(v) == "string" and v ~= "" then
+            return v
+        end
+    end
+    return nil
+end
+
+local function isSkoobHost(host)
+    if type(host) ~= "string" then
+        return false
+    end
+    local h = host:lower()
+    return h == "skoob.com.br" or h:match("%.skoob%.com%.br$") ~= nil
+end
+
+function Api.extractEmailToken(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local trimmed = raw:gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" then
+        return nil
+    end
+
+    for _, param in ipairs({ "emailToken", "token" }) do
+        local val = trimmed:match("[?&#]" .. param .. "=([^&#%s]+)")
+        if val and val ~= "" then
+            return url.unescape(val)
+        end
+    end
+
+    if trimmed:find("://", 1, true) or trimmed:find("%s") then
+        return nil
+    end
+
+    if #trimmed >= 16 and trimmed:match("^[%w%-_%.]+$") then
+        return trimmed
+    end
+    return nil
+end
+
+function Api:resolveEmailToken(input, timeout)
+    local direct = Api.extractEmailToken(input)
+    if direct then
+        return direct, nil
+    end
+
+    if type(input) ~= "string" then
+        return nil, "invalid_link"
+    end
+    local trimmed = input:gsub("^%s+", ""):gsub("%s+$", "")
+    local parsed = url.parse(trimmed)
+    if not parsed or (parsed.scheme ~= "http" and parsed.scheme ~= "https") or not isSkoobHost(parsed.host) then
+        return nil, "invalid_link"
+    end
+
+    local headers = {
+        ["user-agent"] = "Mozilla/5.0",
+    }
+    local _body, status, net_err, resp_headers = self:performHttp(trimmed, "HEAD", headers, nil, timeout, { redirect = false })
+    if net_err == nil and status == 405 then
+        _body, status, net_err, resp_headers = self:performHttp(trimmed, "GET", headers, nil, timeout, { redirect = false })
+    end
+    if net_err ~= nil then
+        return nil, net_err
+    end
+
+    local location = findHeader(resp_headers, "location")
+    local token = Api.extractEmailToken(location)
+    if token then
+        return token, nil
+    end
+    return nil, "invalid_link"
+end
+
 function Api:signIn(email, password)
     local data, status, err = self:rawRequest("POST", "v1/user/signin-by-password", {
         email = email,
         password = password,
+    }, nil, nil, nil, {
+        arms_backoff = false,
+        respect_backoff = false,
+    })
+
+    if data == nil then
+        return nil, status, err
+    end
+
+    if type(data.token) ~= "string" or data.token == "" then
+        return nil, status, "missing_token"
+    end
+
+    self.settings:setTokens(data.token, data.refresh_token, data.id)
+    return data, status, nil
+end
+
+function Api:requestLoginLink(email, intention)
+    local body = { email = email }
+    if type(intention) == "string" and intention ~= "" then
+        body.intention = intention
+    end
+    return self:rawRequest("POST", "v2/user/request-token", body, nil, nil, nil, {
+        arms_backoff = false,
+        respect_backoff = false,
+        expect_json = false,
+    })
+end
+
+function Api:signInByToken(token)
+    local data, status, err = self:rawRequest("POST", "v2/user/signin", {
+        token = token,
     }, nil, nil, nil, {
         arms_backoff = false,
         respect_backoff = false,

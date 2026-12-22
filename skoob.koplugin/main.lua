@@ -12,6 +12,7 @@ local Api = require("skoob_api")
 local Covers = require("skoob_covers")
 local Dialogs = require("skoob_dialogs")
 local I18n = require("skoob_i18n")
+local LinkLogin = require("skoob_link_login")
 local Settings = require("skoob_settings")
 local SkoobHub = require("skoob_hub")
 local SkoobPopup = require("skoob_popup")
@@ -89,6 +90,7 @@ function Skoob:init()
     self.interval_task = nil
     self.cover_task = nil
     self.auth_notified = false
+    self.link_login = nil
     self.active_hub = nil
     self.shelf_state = {
         filter = "reading",
@@ -351,8 +353,16 @@ function Skoob:onPosUpdate()
     self:trackPageTurn()
 end
 
+function Skoob:stopLinkLogin()
+    if self.link_login ~= nil then
+        self.link_login:stop()
+        self.link_login = nil
+    end
+end
+
 function Skoob:leaveQuietly()
     self:cancelAllTasks()
+    self:stopLinkLogin()
     if self:isReaderOpen() and self.digest ~= nil and self.settings:isConnected() then
         if self.settings:isEnabled("auto_sync", true) and self:currentLink() ~= nil then
             self:syncCurrentBook({ silent = true, leaving = true })
@@ -1309,7 +1319,7 @@ function Skoob:showLoginDialog()
             },
             {
                 text = "",
-                hint = _("Password"),
+                hint = _("Password (old accounts)"),
                 text_type = "password",
             },
         },
@@ -1338,10 +1348,45 @@ function Skoob:showLoginDialog()
                     end,
                 },
             },
+            {
+                {
+                    text = _("Sign in with e-mail link"),
+                    callback = function()
+                        local fields = dialog:getFields()
+                        local email = trim(fields and fields[1])
+                        if email == "" then
+                            self:notify(_("Enter your e-mail."), 2)
+                            return
+                        end
+                        UIManager:close(dialog)
+                        self:startEmailLinkLogin(email)
+                    end,
+                },
+            },
         },
     })
     UIManager:show(dialog)
     dialog:onShowKeyboard()
+end
+
+function Skoob:finishLogin(data, email_fallback)
+    self.auth_notified = false
+    local me = self.api:getMe()
+    if type(me) == "table" then
+        self.settings:setUser({
+            id = me.id and tostring(me.id) or (data.id and tostring(data.id) or nil),
+            name = me.name,
+            username = me.username,
+            photo_filename = me.photo_filename,
+            bio = me.bio or me.about,
+        })
+    end
+
+    self:refreshStats(true)
+    local user = self.settings:user()
+    local label = (user and (user.name or user.username)) or email_fallback or _("Connected")
+    self:notify(T(_("Connected to Skoob as %1."), label), 3)
+    self:showPanel(false)
 end
 
 function Skoob:performLogin(email, password)
@@ -1358,23 +1403,156 @@ function Skoob:performLogin(email, password)
         return
     end
 
-    self.auth_notified = false
-    local me = self.api:getMe()
-    if type(me) == "table" then
-        self.settings:setUser({
-            id = me.id and tostring(me.id) or (data.id and tostring(data.id) or nil),
-            name = me.name,
-            username = me.username,
-            photo_filename = me.photo_filename,
-            bio = me.bio or me.about,
-        })
+    self:finishLogin(data, email)
+end
+
+function Skoob:startEmailLinkLogin(email)
+    if not self:isOnline() then
+        self:notify(_("Connect to the internet to sign in to Skoob."), 3)
+        return
     end
 
-    self:refreshStats(true)
-    local user = self.settings:user()
-    local label = (user and (user.name or user.username)) or email
-    self:notify(T(_("Connected to Skoob as %1."), label), 3)
-    self:showPanel(false)
+    local data, status, err = Dialogs.withLoading(_("Sending login link…"), function()
+        return self.api:requestLoginLink(email)
+    end)
+    if data == nil then
+        if status == 404 then
+            self:notify(_("E-mail not found on Skoob."), 4)
+        else
+            self:notify(T(_("Could not send login link (%1)."), tostring(err or status or _("error"))), 4)
+        end
+        return
+    end
+
+    self:showLinkReceiver(email)
+end
+
+function Skoob:showLinkReceiver(email)
+    self:stopLinkLogin()
+    local ok_qr, QRMessage = pcall(require, "ui/widget/qrmessage")
+    if not ok_qr or QRMessage == nil then
+        self:notify(_("Link sent! Paste the link from your e-mail below."), 4)
+        self:showManualLinkDialog(email)
+        return
+    end
+
+    local receiver = LinkLogin:new()
+    local qr_widget = nil
+    local handled = false
+
+    local local_url, start_err = receiver:start(function(raw_link)
+        handled = true
+        self.link_login = nil
+        if qr_widget ~= nil then
+            UIManager:close(qr_widget)
+        end
+        UIManager:nextTick(function()
+            self:performTokenLogin(raw_link, email)
+        end)
+    end, function()
+        handled = true
+        self.link_login = nil
+        if qr_widget ~= nil then
+            UIManager:close(qr_widget)
+        end
+        self:notify(_("Timed out waiting for link. Paste it manually if needed."), 4)
+        UIManager:nextTick(function()
+            self:showManualLinkDialog(email)
+        end)
+    end)
+
+    if local_url == nil then
+        logger.warn("Skoob: link receiver fallback:", tostring(start_err))
+        self:notify(_("Link sent! Paste the link from your e-mail below."), 4)
+        self:showManualLinkDialog(email)
+        return
+    end
+
+    self.link_login = receiver
+    qr_widget = QRMessage:new({ text = local_url })
+    local orig_close = qr_widget.onCloseWidget
+    qr_widget.onCloseWidget = function(widget, ...)
+        if orig_close then
+            orig_close(widget, ...)
+        end
+        if self.link_login == receiver then
+            self:stopLinkLogin()
+        end
+        if not handled then
+            handled = true
+            UIManager:nextTick(function()
+                self:showManualLinkDialog(email)
+            end)
+        end
+    end
+
+    UIManager:show(qr_widget)
+    local ok_notif, Notification = pcall(require, "ui/widget/notification")
+    if ok_notif and Notification and type(Notification.notify) == "function" then
+        pcall(function()
+            Notification:notify(_("Link sent! Scan the QR code on your phone to paste it (or tap to paste manually)."))
+        end)
+    end
+end
+
+function Skoob:showManualLinkDialog(email)
+    local dialog
+    dialog = InputDialog:new({
+        title = _("Paste Skoob login link"),
+        input_hint = _("E-mail link or token"),
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Sign in"),
+                    is_enter_default = true,
+                    callback = function()
+                        local raw_link = trim(dialog:getInputText())
+                        if raw_link == "" then
+                            self:notify(_("Paste the link or token from your e-mail."), 2)
+                            return
+                        end
+                        UIManager:close(dialog)
+                        self:performTokenLogin(raw_link, email)
+                    end,
+                },
+            },
+        },
+    })
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Skoob:performTokenLogin(raw_link, email_fallback)
+    if not self:isOnline() then
+        self:notify(_("Connect to the internet to sign in to Skoob."), 3)
+        return
+    end
+
+    local data, status, err = Dialogs.withLoading(_("Signing in to Skoob…"), function()
+        local token, resolve_err = self.api:resolveEmailToken(raw_link)
+        if not token then
+            return nil, nil, resolve_err or "invalid_link"
+        end
+        return self.api:signInByToken(token)
+    end)
+
+    if data == nil then
+        if err == "invalid_link" then
+            self:notify(_("Invalid login link or token. Copy the full link from the Skoob e-mail."), 4)
+        else
+            self:notify(T(_("Sign-in failed (%1)."), tostring(err or status or _("error"))), 4)
+        end
+        return
+    end
+
+    self:finishLogin(data, email_fallback)
 end
 
 function Skoob:showSearchDialog()

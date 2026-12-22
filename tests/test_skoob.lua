@@ -47,9 +47,15 @@ end
 package.preload["socket.url"] = function()
     return {
         parse = function(u)
-            return { scheme = u:match("^(https?)://") }
+            local scheme, host = u:match("^(https?)://([^/:?#]+)")
+            return { scheme = scheme, host = host }
         end,
         escape = function(s) return s end,
+        unescape = function(s)
+            return (tostring(s or ""):gsub("%%(%x%x)", function(h)
+                return string.char(tonumber(h, 16))
+            end))
+        end,
     }
 end
 package.preload["ltn12"] = function()
@@ -780,7 +786,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.0.0", "_meta version")
+assert_eq(meta.version, "2.1.0", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -1552,6 +1558,162 @@ assert_eq(bad_ell, false, "popup does not ellipsize 'Lendo' or 'Sincronizar'")
 package.loaded["device"].screen.scaleBySize = orig_scale
 package.loaded["ui/rendertext"].sizeUtf8Text = orig_size_fn
 screen_w, screen_h = orig_w, orig_h
+end
+
+-- Magic-link / passwordless login tests
+do
+local LinkLogin = require("skoob_link_login")
+local FAKE_HEX = string.rep("a1b2c3d4", 8) -- 64 hex chars
+
+-- extractEmailToken
+assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/login?emailToken=" .. FAKE_HEX), FAKE_HEX, "extract emailToken query")
+assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/login?foo=1&emailToken=" .. FAKE_HEX .. "&bar=2"), FAKE_HEX, "extract emailToken middle param")
+assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/login#emailToken=" .. FAKE_HEX), FAKE_HEX, "extract emailToken fragment")
+assert_eq(Api.extractEmailToken("https://skoob.com.br/pt/login?token=" .. FAKE_HEX), FAKE_HEX, "extract token fallback query")
+assert_eq(Api.extractEmailToken("  " .. FAKE_HEX .. "  "), FAKE_HEX, "extract raw trimmed hex token")
+assert_eq(Api.extractEmailToken("https://url1043.skoob.com.br/ls/click?upn=abc123"), nil, "sendgrid redirect url returns nil without resolving")
+assert_eq(Api.extractEmailToken(""), nil, "empty token returns nil")
+assert_eq(Api.extractEmailToken("hello world"), nil, "whitespace text returns nil")
+
+-- resolveEmailToken (SendGrid HEAD redirect=false, SSRF guard, no auth header leak)
+local seen_reqs = {}
+local ll_settings = makeMemSettings()
+ll_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+local ll_api = Api:new(ll_settings, function() end, {
+    now = function() return 1000 end,
+    http_request = function(req)
+        seen_reqs[#seen_reqs + 1] = req
+        if req.url:find("url1043%.skoob%.com%.br") then
+            return 1, 302, { Location = "https://skoob.com.br/pt/login?emailToken=" .. FAKE_HEX }
+        end
+        if req.url:find("v2/user/request%-token") then
+            return 1, 204
+        end
+        if req.url:find("v2/user/signin") then
+            req.sink('{"token":"' .. VALID_JWT .. '","refresh_token":"ref","id":"42"}')
+            return 1, 200
+        end
+        return 1, 404
+    end,
+})
+
+local tok, terr = ll_api:resolveEmailToken(FAKE_HEX)
+assert_eq(tok, FAKE_HEX, "resolveEmailToken returns raw token directly")
+assert_eq(terr, nil, "resolveEmailToken raw token has no error")
+assert_eq(#seen_reqs, 0, "resolveEmailToken makes no HTTP request for raw token")
+
+local bad_tok, bad_err = ll_api:resolveEmailToken("https://evil.example.com/ls/click?upn=abc")
+assert_eq(bad_tok, nil, "resolveEmailToken rejects non-skoob host")
+assert_eq(bad_err, "invalid_link", "resolveEmailToken returns invalid_link for non-skoob host")
+assert_eq(#seen_reqs, 0, "resolveEmailToken makes no HTTP request for non-skoob host")
+
+local res_tok, res_err = ll_api:resolveEmailToken("https://url1043.skoob.com.br/ls/click?upn=abc")
+assert_eq(res_tok, FAKE_HEX, "resolveEmailToken extracts emailToken from 302 Location")
+assert_eq(res_err, nil, "resolveEmailToken SendGrid redirect has no error")
+assert_eq(seen_reqs[1].method, "HEAD", "resolveEmailToken uses HEAD")
+assert_eq(seen_reqs[1].redirect, false, "resolveEmailToken disables auto redirect")
+assert_eq(seen_reqs[1].headers["authorization"], nil, "resolveEmailToken never leaks authorization header")
+assert_eq(seen_reqs[1].headers["x-device-id"], nil, "resolveEmailToken does not send device id to redirect")
+
+-- requestLoginLink
+local rl_data, rl_status, rl_err = ll_api:requestLoginLink("user@example.com")
+assert_eq(rl_status, 204, "requestLoginLink returns 204")
+assert_eq(rl_err, nil, "requestLoginLink no error on 204")
+assert_eq(rl_data ~= nil, true, "requestLoginLink returns non-nil table")
+assert_eq(seen_reqs[2].method, "POST", "requestLoginLink uses POST")
+assert_eq(seen_reqs[2].url:find("v2/user/request%-token") ~= nil, true, "requestLoginLink calls v2/user/request-token")
+
+-- signInByToken
+local si_settings = makeMemSettings()
+local si_api = Api:new(si_settings, function() end, {
+    now = function() return 1000 end,
+    http_request = function(req)
+        seen_reqs[#seen_reqs + 1] = req
+        req.sink('{"token":"' .. VALID_JWT .. '","refresh_token":"ref","id":"42"}')
+        return 1, 200
+    end,
+})
+local si_data, si_status, si_err = si_api:signInByToken(FAKE_HEX)
+assert_eq(si_status, 200, "signInByToken returns 200")
+assert_eq(si_err, nil, "signInByToken has no error")
+assert_eq(si_data.id, "42", "signInByToken returns user id")
+assert_eq(si_settings:accessToken(), VALID_JWT, "signInByToken stores access token")
+assert_eq(si_settings:refreshToken(), "ref", "signInByToken stores refresh token")
+
+-- LinkLogin helpers and request lifecycle
+assert_eq(
+    LinkLogin.parseFormLink("link=https%3A%2F%2Furl1043.skoob.com.br%2Fls%2Fclick%3Fupn%3Da+b"),
+    "https://url1043.skoob.com.br/ls/click?upn=a b",
+    "parseFormLink decodes url-encoded link and plus"
+)
+assert_eq(LinkLogin.parseFormLink("link=   "), nil, "parseFormLink rejects blank")
+assert_eq(LinkLogin.parseFormLink("other=1"), nil, "parseFormLink rejects missing link field")
+
+local sent_http = {}
+local server_closed = false
+local client_closed = false
+local received_link = nil
+local fake_client = {
+    step = 0,
+    settimeout = function() end,
+    receive = function(_self, pattern)
+        if pattern == "*l" then
+            _self.step = _self.step + 1
+            local lines = {
+                "POST /TESTNONCE HTTP/1.1",
+                "Host: 192.168.1.5:12345",
+                "Content-Type: application/x-www-form-urlencoded",
+                "Content-Length: 55",
+                "",
+            }
+            return lines[_self.step]
+        end
+        return "link=https%3A%2F%2Fskoob.com.br%2Fpt%2Flogin%3FemailToken%3D1234"
+    end,
+    send = function(_self, data)
+        sent_http[#sent_http + 1] = data
+        return #data
+    end,
+    close = function() client_closed = true end,
+}
+local fake_server = {
+    bind = function() return 1 end,
+    listen = function() return 1 end,
+    settimeout = function() end,
+    getsockname = function() return "0.0.0.0", 54321 end,
+    accept = function() return fake_client end,
+    close = function() server_closed = true end,
+}
+local scheduled = {}
+local fake_ui = {
+    scheduleIn = function(_self, _delay, fn) scheduled[#scheduled + 1] = fn end,
+    unschedule = function(_self, _fn) end,
+}
+local fake_socket = {
+    tcp = function() return fake_server end,
+    udp = function()
+        return {
+            setpeername = function() end,
+            getsockname = function() return "192.168.1.5" end,
+            close = function() end,
+        }
+    end,
+}
+
+local srv = LinkLogin:new({
+    socket = fake_socket,
+    ui_manager = fake_ui,
+    nonce = "TESTNONCE",
+    now = function() return 100 end,
+})
+local local_url, start_err = srv:start(function(link) received_link = link end)
+assert_eq(local_url, "http://192.168.1.5:54321/TESTNONCE", "LinkLogin returns expected local URL")
+assert_eq(start_err, nil, "LinkLogin starts cleanly")
+scheduled[1]()
+assert_eq(received_link, "https://skoob.com.br/pt/login?emailToken=1234", "LinkLogin receives decoded link")
+assert_eq(client_closed, true, "LinkLogin closes client socket")
+assert_eq(server_closed, true, "LinkLogin closes server socket after receiving link")
+assert_eq((sent_http[1] or ""):find("200 OK") ~= nil, true, "LinkLogin replies 200 OK")
 end
 
 print("ALL SKOOB TESTS PASSED")

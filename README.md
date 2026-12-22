@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-KOReader-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Version](https://img.shields.io/badge/version-2.0.0-black.svg)
+![Version](https://img.shields.io/badge/version-2.1.0-black.svg)
 
 > **Disclaimer / Aviso:** Unofficial community plugin. Not affiliated with, endorsed by, or sponsored by Skoob.
 > Plugin comunitário não oficial. Sem vínculo, endosso ou patrocínio do Skoob.
@@ -23,7 +23,9 @@ A minimal, high-contrast **KOReader** plugin to sync reading progress, bookshelf
 | :---: | :---: | :---: | :---: |
 | ![Book Details](assets/screenshots/book-details.jpg) | ![Profile and Annual Goal](assets/screenshots/profile-goal.jpg) | ![Offline Queue](assets/screenshots/queue.jpg) | ![KOReader Menu](assets/screenshots/menu.jpg) |
 
-### Highlights (v2.0.0)
+### Highlights (v2.1.0)
+
+- **Passwordless e-mail link login (`skoob_link_login.lua`):** supports both legacy e-mail + password accounts and new Skoob accounts via e-mail login link — with a temporary local Wi-Fi QR page to paste the link from your phone (plus manual fallback and automatic SendGrid redirect resolution).
 
 - **Direct `paintTo` UI & Scroll Engine (`skoob_canvas.lua`, `skoob_scroll.lua`):** crisp e-ink contrast, real vertical scrolling (swipe, partial-repaint scrollbar drag, `PgFwd`/`PgBack` keys), bounded cover cache (24 entries), and zero `VerticalGroup`/`HorizontalGroup` nesting.
 - **Full-screen Central Hub (`skoob_hub.lua`, `skoob_hub_pages.lua`):** bottom tab bar (`Shelf`, `Search`, `Profile`, `Queue` with offline badge), cover grid & hairline list, local sorting, background cover queue, hold context sheet, infinite pagination, scrollable profile with monthly bar chart, expandable synopsis, spoiler tap-to-reveal, and pill toggle settings.
@@ -62,7 +64,9 @@ zip -r skoob.koplugin.zip skoob.koplugin -x "*.DS_Store"
 
 Plugin minimalista e fluido (inspirado na filosofia **ZenLabs / ZenOS / ZenPM**) para sincronizar progresso de leitura, status da estante, avaliações, comentários e acompanhar sua **Meta Anual** do **Skoob** diretamente no **KOReader**.
 
-### Destaques da v2.0.0
+### Destaques da v2.1.0
+
+- **Login por link no e-mail (`skoob_link_login.lua`):** suporte tanto às contas antigas (e-mail + senha) quanto às contas novas sem senha, com QR code local no Wi-Fi para colar o link pelo celular (além de fallback manual e resolução automática do redirect do SendGrid).
 
 - **Motor gráfico direto em `paintTo` (`skoob_canvas.lua`, `skoob_scroll.lua`):** alto contraste em telas e-ink (branco puro, tinta preta, bordas finas, pílulas sólidas), rolagem vertical real (swipe, arraste parcial da scrollbar sem re-renderizar cards, botões físicos `PgFwd`/`PgBack`) e zero dependência de `VerticalGroup`/`HorizontalGroup`.
 - **Hub Central em tela cheia (`skoob_hub.lua`, `skoob_hub_pages.lua`):**

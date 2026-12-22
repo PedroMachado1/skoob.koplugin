@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0 — 2026-12-22
+
+- **Passwordless e-mail link sign-in (`skoob_api.lua`, `skoob_link_login.lua`, `main.lua`):** added **"Sign in with e-mail link"** for newer Skoob accounts alongside legacy e-mail + password login.
+  - Sends login link via `POST v2/user/request-token` and completes sign-in via `POST v2/user/signin`.
+  - Extracts `emailToken` from direct URLs, fallback `token`, raw token strings, or Skoob/SendGrid click-tracking redirects (`HEAD` with `redirect = false`, restricted to `*.skoob.com.br` hosts, no auth/device headers sent).
+  - Spins up a temporary nonce-protected local HTTP receiver (`QRMessage` on Wi-Fi) so users can paste the long e-mail link from their phone, with automatic manual input fallback on close, timeout, or when no local IP is available.
+  - Stops the local receiver cleanly on document close / suspend (`leaveQuietly()`).
+- **Translations & tests (`l10n/pt_BR.lua`, `tests/test_skoob.lua`):** added Brazilian Portuguese translations for all new login strings and unit tests for token extraction, redirect resolution, SSRF guard, request/sign-in endpoints, and the local HTTP receiver lifecycle.
+
 ## 2.0.0 — 2026-12-21
 
 - **ZenLabs redesign (`skoob_canvas.lua`, `skoob_scroll.lua`):** direct `paintTo` rendering engine with crisp high-contrast e-ink palette (pure white/black, hairline dividers, solid pill buttons), real vertical scrolling (swipe, partial-repaint scrollbar drag, `PgFwd`/`PgBack`), viewport culling, UTF-8 safe wrapping/ellipsizing, bounded scaled-cover cache (24 entries), and `pcall` fallbacks for `blitbuffer` / `ImageWidget`.
