@@ -1777,4 +1777,45 @@ package.loaded["socket"] = orig_sock_loaded
 screen_w, screen_h = orig_w_qr, orig_h_qr
 end
 
+-- Kindle firewall rules opened on start and closed exactly once on stop
+do
+local fw_cmds = {}
+local LinkLogin = require("skoob_link_login")
+local srv_fw = LinkLogin:new({
+    is_kindle = true,
+    exec = function(cmd) fw_cmds[#fw_cmds + 1] = cmd end,
+    socket = {
+        tcp = function()
+            return {
+                bind = function() return 1 end,
+                listen = function() return 1 end,
+                settimeout = function() end,
+                getsockname = function() return "0.0.0.0", 43210 end,
+                accept = function() return nil end,
+                close = function() end,
+            }
+        end,
+        udp = function()
+            return {
+                setpeername = function() end,
+                getsockname = function() return "192.168.1.5" end,
+                close = function() end,
+            }
+        end,
+    },
+    ui_manager = { scheduleIn = function() end, unschedule = function() end },
+    nonce = "FWNONCE",
+})
+local fw_url = srv_fw:start(function() end)
+assert_eq(fw_url, "http://192.168.1.5:43210/FWNONCE", "Kindle LinkLogin starts")
+assert_eq(#fw_cmds, 2, "Kindle opens INPUT and OUTPUT iptables rules")
+assert_eq(fw_cmds[1]:find("%-I INPUT %-p tcp %-%-dport 43210") ~= nil, true, "INPUT rule uses bound port")
+assert_eq(fw_cmds[2]:find("%-I OUTPUT %-p tcp %-%-sport 43210") ~= nil, true, "OUTPUT rule uses bound port")
+srv_fw:stop()
+srv_fw:stop()
+assert_eq(#fw_cmds, 4, "Kindle removes iptables rules once on stop (idempotent)")
+assert_eq(fw_cmds[3]:find("%-D INPUT %-p tcp %-%-dport 43210") ~= nil, true, "INPUT rule removed on stop")
+assert_eq(fw_cmds[4]:find("%-D OUTPUT %-p tcp %-%-sport 43210") ~= nil, true, "OUTPUT rule removed on stop")
+end
+
 print("ALL SKOOB TESTS PASSED")

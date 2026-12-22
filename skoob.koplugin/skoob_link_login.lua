@@ -95,14 +95,43 @@ local function detectLocalIp(socket_mod)
     return ip
 end
 
+local function detectIsKindle()
+    local ok, Device = pcall(require, "device")
+    return ok and Device ~= nil and type(Device.isKindle) == "function" and Device:isKindle() or false
+end
+
+local function toggleKindleFirewall(exec_fn, action, port)
+    local p = tonumber(port)
+    if not p or p < 1 or p > 65535 or p ~= math.floor(p) then
+        return
+    end
+    local op_in = action == "add" and "-I INPUT" or "-D INPUT"
+    local op_out = action == "add" and "-I OUTPUT" or "-D OUTPUT"
+    pcall(exec_fn, string.format(
+        "iptables %s -p tcp --dport %d -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT",
+        op_in, p
+    ))
+    pcall(exec_fn, string.format(
+        "iptables %s -p tcp --sport %d -m conntrack --ctstate ESTABLISHED -j ACCEPT",
+        op_out, p
+    ))
+end
+
 function LinkLogin:new(deps)
     deps = deps or {}
+    local is_kindle = deps.is_kindle
+    if is_kindle == nil then
+        is_kindle = detectIsKindle()
+    end
     return setmetatable({
         socket = deps.socket or require("socket"),
         ui_manager = deps.ui_manager or require("ui/uimanager"),
         now = deps.now or os.time,
+        exec = deps.exec or os.execute,
+        is_kindle = is_kindle == true,
         nonce = deps.nonce or generateNonce(),
         server = nil,
+        firewall_port = nil,
         poll_fn = nil,
         on_link = nil,
         on_timeout = nil,
@@ -122,6 +151,11 @@ function LinkLogin:stop()
             self.server:close()
         end)
         self.server = nil
+    end
+    if self.firewall_port ~= nil then
+        local port = self.firewall_port
+        self.firewall_port = nil
+        toggleKindleFirewall(self.exec, "del", port)
     end
     self.on_link = nil
     self.on_timeout = nil
@@ -226,7 +260,7 @@ function LinkLogin:start(on_link, on_timeout)
         return nil, tostring(err_bind or "bind_error")
     end
 
-    local ok_listen, err_listen = server:listen(2)
+    local ok_listen, err_listen = server:listen(8)
     if not ok_listen then
         pcall(function() server:close() end)
         return nil, tostring(err_listen or "listen_error")
@@ -240,6 +274,10 @@ function LinkLogin:start(on_link, on_timeout)
     end
 
     self.server = server
+    if self.is_kindle then
+        toggleKindleFirewall(self.exec, "add", port)
+        self.firewall_port = port
+    end
     self.on_link = on_link
     self.on_timeout = on_timeout
     self.expires_at = self.now() + MAX_LIFETIME_SECONDS

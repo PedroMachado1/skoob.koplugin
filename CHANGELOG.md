@@ -3,7 +3,8 @@
 ## 2.1.1 — 2026-12-22
 
 - **Support Skoob SSO magic-link format (`skoob_api.lua`):** `Api.extractEmailToken` now parses `skoob://request-auth/<token>` deep links and nested `/pt/sso?link=...` redirect URLs in addition to `?emailToken=`, `?token=`, and raw tokens.
-- **Tests (`tests/test_skoob.lua`):** added unit tests for `skoob://request-auth/`, nested `sso?link=` URLs, and rejection of unrelated deep links.
+- **Kindle firewall fix (`skoob_link_login.lua`):** opens temporary `iptables` `INPUT`/`OUTPUT` rules on Kindle devices for the ephemeral local receiver port and removes them idempotently on close/stop (matching KOReader's `SSH.koplugin` / `httpinspector.koplugin`), and increases `listen` backlog to `8`.
+- **Tests (`tests/test_skoob.lua`):** added unit tests for `skoob://request-auth/`, nested `sso?link=` URLs, rejection of unrelated deep links, and Kindle firewall rule add/remove idempotency.
 
 ## 2.1.0 — 2026-12-22
 
