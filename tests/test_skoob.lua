@@ -1716,4 +1716,61 @@ assert_eq(server_closed, true, "LinkLogin closes server socket after receiving l
 assert_eq((sent_http[1] or ""):find("200 OK") ~= nil, true, "LinkLogin replies 200 OK")
 end
 
+-- showLinkReceiver passes explicit square width/height to QRMessage (required on KOReader v2026.07.2)
+do
+local qr_opts = nil
+local orig_qr_preload = package.preload["ui/widget/qrmessage"]
+local orig_qr_loaded = package.loaded["ui/widget/qrmessage"]
+local orig_sock_preload = package.preload["socket"]
+local orig_sock_loaded = package.loaded["socket"]
+local orig_w_qr, orig_h_qr = screen_w, screen_h
+screen_w, screen_h = 600, 800
+package.loaded["ui/widget/qrmessage"] = nil
+package.preload["ui/widget/qrmessage"] = function()
+    return {
+        new = function(_self, opts)
+            qr_opts = opts
+            return { onCloseWidget = function() end }
+        end,
+    }
+end
+package.loaded["socket"] = nil
+package.preload["socket"] = function()
+    return {
+        tcp = function()
+            return {
+                bind = function() return 1 end,
+                listen = function() return 1 end,
+                settimeout = function() end,
+                getsockname = function() return "0.0.0.0", 54321 end,
+                accept = function() return nil end,
+                close = function() end,
+            }
+        end,
+        udp = function()
+            return {
+                setpeername = function() end,
+                getsockname = function() return "192.168.1.5" end,
+                close = function() end,
+            }
+        end,
+    }
+end
+local orig_next_tick = package.loaded["ui/uimanager"].nextTick
+package.loaded["ui/uimanager"].nextTick = function(_self, fn) if fn then fn() end end
+local SkoobMod = require("main")
+local s_inst = setmetatable({ link_login = nil }, { __index = SkoobMod })
+s_inst:showLinkReceiver("user@example.com")
+s_inst:stopLinkLogin()
+assert_eq(qr_opts ~= nil, true, "showLinkReceiver opens QRMessage")
+assert_eq(qr_opts.width, 468, "QRMessage width scaled to 78% of min screen dimension")
+assert_eq(qr_opts.height, 468, "QRMessage height matches width")
+package.loaded["ui/uimanager"].nextTick = orig_next_tick
+package.preload["ui/widget/qrmessage"] = orig_qr_preload
+package.loaded["ui/widget/qrmessage"] = orig_qr_loaded
+package.preload["socket"] = orig_sock_preload
+package.loaded["socket"] = orig_sock_loaded
+screen_w, screen_h = orig_w_qr, orig_h_qr
+end
+
 print("ALL SKOOB TESTS PASSED")

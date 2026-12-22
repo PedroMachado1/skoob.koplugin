@@ -1,4 +1,5 @@
 local ConfirmBox = require("ui/widget/confirmbox")
+local Device = require("device")
 local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
@@ -1468,8 +1469,14 @@ function Skoob:showLinkReceiver(email)
         return
     end
 
+    local sw, sh = Device.screen:getWidth(), Device.screen:getHeight()
+    local qr_size = math.floor(math.min(sw, sh) * 0.78)
     self.link_login = receiver
-    qr_widget = QRMessage:new({ text = local_url })
+    qr_widget = QRMessage:new({
+        text = local_url,
+        width = qr_size,
+        height = qr_size,
+    })
     local orig_close = qr_widget.onCloseWidget
     qr_widget.onCloseWidget = function(widget, ...)
         if orig_close then
