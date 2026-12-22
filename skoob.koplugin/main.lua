@@ -1309,17 +1309,26 @@ function Skoob:showFlushOutbox()
         tostring(res.sent), tostring(res.remaining), tostring(res.dropped)), 3)
 end
 
-function Skoob:showLoginDialog()
+function Skoob:showLoginDialog(draft)
+    local saved_remember, saved_email, saved_password = self.settings:savedLogin()
+    local remember = draft and draft.remember
+    if remember == nil then
+        remember = saved_remember
+    end
+    local init_email = (draft and draft.email) or saved_email or ""
+    local init_password = (draft and draft.password) or saved_password or ""
+    local remember_label = remember and _("Remember login: On") or _("Remember login: Off")
+
     local dialog
     dialog = MultiInputDialog:new({
         title = _("Sign in to Skoob"),
         fields = {
             {
-                text = "",
+                text = init_email,
                 hint = _("E-mail"),
             },
             {
-                text = "",
+                text = init_password,
                 hint = _("Password (old accounts)"),
                 text_type = "password",
             },
@@ -1345,7 +1354,7 @@ function Skoob:showLoginDialog()
                             return
                         end
                         UIManager:close(dialog)
-                        self:performLogin(email, password)
+                        self:performLogin(email, password, remember)
                     end,
                 },
             },
@@ -1359,8 +1368,29 @@ function Skoob:showLoginDialog()
                             self:notify(_("Enter your e-mail."), 2)
                             return
                         end
+                        if remember then
+                            self.settings:setSavedLogin(email, "")
+                        else
+                            self.settings:clearSavedLogin()
+                        end
                         UIManager:close(dialog)
                         self:startEmailLinkLogin(email)
+                    end,
+                },
+            },
+            {
+                {
+                    text = remember_label,
+                    callback = function()
+                        local fields = dialog:getFields()
+                        local cur_email = trim(fields and fields[1])
+                        local cur_password = tostring(fields and fields[2] or "")
+                        UIManager:close(dialog)
+                        self:showLoginDialog({
+                            email = cur_email,
+                            password = cur_password,
+                            remember = not remember,
+                        })
                     end,
                 },
             },
@@ -1390,7 +1420,7 @@ function Skoob:finishLogin(data, email_fallback)
     self:showPanel(false)
 end
 
-function Skoob:performLogin(email, password)
+function Skoob:performLogin(email, password, remember)
     if not self:isOnline() then
         self:notify(_("Connect to the internet to sign in to Skoob."), 3)
         return
@@ -1402,6 +1432,12 @@ function Skoob:performLogin(email, password)
     if data == nil then
         self:notify(T(_("Sign-in failed (%1)."), tostring(err or status or _("error"))), 4)
         return
+    end
+
+    if remember then
+        self.settings:setSavedLogin(email, password)
+    elseif remember == false then
+        self.settings:clearSavedLogin()
     end
 
     self:finishLogin(data, email)

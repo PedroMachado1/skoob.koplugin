@@ -146,8 +146,10 @@ return {
     ["Invalid login link or token. Copy the full link from the Skoob e-mail."] =
         "Link ou token inválido. Copie o link completo do e-mail do Skoob.",
     ["Connect Skoob to KOReader"] = "Conectar Skoob ao KOReader",
-    ["Paste the login link from the Skoob e-mail (or the token) below:"] =
-        "Cole abaixo o link de acesso do e-mail do Skoob (ou o token):",
+    ["In the Skoob e-mail, press and hold the \"Acessar minha conta\" button, copy its URL/link (do not just click it), and paste it below:"] =
+        "No e-mail do Skoob, pressione e segure o botão \"Acessar minha conta\", copie a URL/link (não apenas clique nele) e cole abaixo:",
+    ["Remember login: On"] = "Lembrar login: Ligado",
+    ["Remember login: Off"] = "Lembrar login: Desligado",
     ["Connect Kindle"] = "Conectar Kindle",
     ["Paste a valid link or token."] = "Cole um link ou token válido.",
     ["Link received!"] = "Link recebido!",

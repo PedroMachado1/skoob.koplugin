@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-KOReader-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Version](https://img.shields.io/badge/version-2.1.1-black.svg)
+![Version](https://img.shields.io/badge/version-2.1.2-black.svg)
 
 > **Disclaimer / Aviso:** Unofficial community plugin. Not affiliated with, endorsed by, or sponsored by Skoob.
 > Plugin comunitário não oficial. Sem vínculo, endosso ou patrocínio do Skoob.
@@ -50,6 +50,16 @@ Search for `skoob.koplugin` in **Storefront** or **AppStore**, or download `skoo
 3. Restart KOReader.
 4. Open **Tools → Skoob → Open Skoob Panel** (opens the **Central Hub** outside a book, or the **Quick Popup** while reading).
 
+### Sign in
+
+- **Legacy accounts (with password):** enter your e-mail and password, then tap **Sign in**.
+- **New accounts (passwordless e-mail link):**
+  1. Enter your e-mail and tap **Sign in with e-mail link**.
+  2. Scan the QR code shown on your e-reader using your phone (same Wi-Fi network).
+  3. In the e-mail received from Skoob, **press and hold the “Acessar minha conta” button and copy its link/URL** (do not just click it).
+  4. Paste the copied URL into the page opened by the QR code and tap **Connect Kindle**.
+  5. *(Optional)* Tap the QR code to close it and paste the link/token manually on the e-reader.
+
 ### Development & Tests
 
 ```bash
@@ -91,6 +101,16 @@ Plugin minimalista e fluido (inspirado na filosofia **ZenLabs / ZenOS / ZenPM**)
    - Linux: `~/.config/koreader/plugins/skoob.koplugin/`
 3. Reinicie o KOReader.
 4. Acesse **Ferramentas → Skoob → Abrir Painel Skoob** (fora do livro abre o **Hub Central**; dentro do livro abre o **Popup rápido**).
+
+### Como entrar
+
+- **Contas antigas (com senha):** informe e-mail e senha e toque em **Entrar**.
+- **Contas novas (link por e-mail, sem senha):**
+  1. Informe seu e-mail e toque em **Entrar com link no e-mail**.
+  2. Escaneie o QR Code exibido no e-reader usando o celular (na mesma rede Wi-Fi).
+  3. No e-mail enviado pelo Skoob, **pressione e segure o botão “Acessar minha conta” e copie a URL/link** (não apenas clique nele).
+  4. Cole a URL copiada na página aberta pelo QR Code e toque em **Conectar Kindle**.
+  5. *(Opcional)* Toque no QR Code para fechar e colar o link ou token manualmente no e-reader.
 
 ## License
 

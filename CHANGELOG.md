@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.2 — 2026-12-22
+
+- **Remember login toggle (`skoob_settings.lua`, `main.lua`):** added an opt-in **Remember login: Off/On** button in the sign-in dialog to save and prefill e-mail (and password for legacy accounts). Saved credentials persist across session expiry, are cleared if toggled off on sign-in, and are removed on disconnect.
+- **Clearer link-copy instructions (`skoob_link_login.lua`, `README.md`, `l10n/pt_BR.lua`):** explicitly instructs users to press and hold the **“Acessar minha conta”** button in the Skoob e-mail and copy its URL/link rather than clicking it.
+
 ## 2.1.1 — 2026-12-22
 
 - **Support Skoob SSO magic-link format (`skoob_api.lua`):** `Api.extractEmailToken` now parses `skoob://request-auth/<token>` deep links and nested `/pt/sso?link=...` redirect URLs in addition to `?emailToken=`, `?token=`, and raw tokens.

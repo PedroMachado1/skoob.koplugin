@@ -165,7 +165,7 @@ function LinkLogin:formPage(error_msg)
     local err_html = error_msg and ('<p style="color:#b00"><strong>' .. htmlEscape(error_msg) .. '</strong></p>') or ""
     return buildHtml(
         '<h2>' .. htmlEscape(_("Connect Skoob to KOReader")) .. '</h2>'
-        .. '<p>' .. htmlEscape(_("Paste the login link from the Skoob e-mail (or the token) below:")) .. '</p>'
+        .. '<p>' .. htmlEscape(_("In the Skoob e-mail, press and hold the \"Acessar minha conta\" button, copy its URL/link (do not just click it), and paste it below:")) .. '</p>'
         .. err_html
         .. '<form method="POST" action="/' .. htmlEscape(self.nonce) .. '">'
         .. '<input type="text" name="link" placeholder="https://url1043.skoob.com.br/..." autofocus required>'

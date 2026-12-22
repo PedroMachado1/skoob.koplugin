@@ -98,6 +98,31 @@ function Settings:disconnect()
     self:set("outbox", nil)
     self:set("links", nil)
     self:set("busy", nil)
+    self:clearSavedLogin()
+end
+
+function Settings:savedLogin()
+    local remember = self:get("remember_login", false) == true
+    if not remember then
+        return false, "", ""
+    end
+    local email = self:get("saved_email", "")
+    local password = self:get("saved_password", "")
+    if type(email) ~= "string" then email = "" end
+    if type(password) ~= "string" then password = "" end
+    return true, email, password
+end
+
+function Settings:setSavedLogin(email, password)
+    self:set("remember_login", true)
+    self:set("saved_email", email ~= "" and email or nil)
+    self:set("saved_password", (type(password) == "string" and password ~= "") and password or nil)
+end
+
+function Settings:clearSavedLogin()
+    self:set("remember_login", false)
+    self:set("saved_email", nil)
+    self:set("saved_password", nil)
 end
 
 function Settings:statsCache()

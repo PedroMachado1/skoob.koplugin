@@ -786,7 +786,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.1.1", "_meta version")
+assert_eq(meta.version, "2.1.2", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -1816,6 +1816,36 @@ srv_fw:stop()
 assert_eq(#fw_cmds, 4, "Kindle removes iptables rules once on stop (idempotent)")
 assert_eq(fw_cmds[3]:find("%-D INPUT %-p tcp %-%-dport 43210") ~= nil, true, "INPUT rule removed on stop")
 assert_eq(fw_cmds[4]:find("%-D OUTPUT %-p tcp %-%-sport 43210") ~= nil, true, "OUTPUT rule removed on stop")
+end
+
+-- Remember login settings & HTML instructions
+do
+local rl_settings = makeMemSettings()
+local rem, em, pw = rl_settings:savedLogin()
+assert_eq(rem, false, "remember login defaults off")
+assert_eq(em, "", "saved email defaults empty")
+assert_eq(pw, "", "saved password defaults empty")
+
+rl_settings:setSavedLogin("reader@example.com", "secret-pass")
+rem, em, pw = rl_settings:savedLogin()
+assert_eq(rem, true, "remember login enabled")
+assert_eq(em, "reader@example.com", "saved email returned")
+assert_eq(pw, "secret-pass", "saved password returned")
+
+rl_settings:disconnect()
+rem, em, pw = rl_settings:savedLogin()
+assert_eq(rem, false, "disconnect clears remember login")
+assert_eq(em, "", "disconnect clears saved email")
+assert_eq(pw, "", "disconnect clears saved password")
+
+local LinkLogin = require("skoob_link_login")
+local srv_html = LinkLogin:new({
+    socket = { tcp = function() end, udp = function() end },
+    ui_manager = { scheduleIn = function() end, unschedule = function() end },
+    nonce = "HTMLNONCE",
+})
+local html = srv_html:formPage()
+assert_eq(html:find("Acessar minha conta", 1, true) ~= nil, true, "HTML form mentions Acessar minha conta button")
 end
 
 print("ALL SKOOB TESTS PASSED")
