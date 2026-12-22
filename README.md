@@ -1,0 +1,93 @@
+# Skoob for KOReader (`skoob.koplugin`)
+
+![Platform](https://img.shields.io/badge/platform-KOReader-green.svg)
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
+![Version](https://img.shields.io/badge/version-2.0.0-black.svg)
+
+> **Disclaimer / Aviso:** Unofficial community plugin. Not affiliated with, endorsed by, or sponsored by Skoob.
+> Plugin comunitário não oficial. Sem vínculo, endosso ou patrocínio do Skoob.
+
+---
+
+## English
+
+A minimal, high-contrast **KOReader** plugin to sync reading progress, bookshelf status, ratings, comments, reading stats/streaks, and track your **Annual Reading Goal** on **Skoob** — with full offline queue support.
+
+### Screenshots
+
+| Reader Popup | Bookshelf (Want to Read) | Bookshelf (Reading) |
+| :---: | :---: | :---: |
+| ![Reader Popup](assets/screenshots/reader-popup.jpg) | ![Bookshelf - Want to Read](assets/screenshots/shelf-want-to-read.jpg) | ![Bookshelf - Reading](assets/screenshots/shelf-reading.jpg) |
+
+| Book Details | Profile & Annual Goal | Offline Queue | KOReader Menu |
+| :---: | :---: | :---: | :---: |
+| ![Book Details](assets/screenshots/book-details.jpg) | ![Profile and Annual Goal](assets/screenshots/profile-goal.jpg) | ![Offline Queue](assets/screenshots/queue.jpg) | ![KOReader Menu](assets/screenshots/menu.jpg) |
+
+### Highlights (v2.0.0)
+
+- **Direct `paintTo` UI & Scroll Engine (`skoob_canvas.lua`, `skoob_scroll.lua`):** crisp e-ink contrast, real vertical scrolling (swipe, partial-repaint scrollbar drag, `PgFwd`/`PgBack` keys), bounded cover cache (24 entries), and zero `VerticalGroup`/`HorizontalGroup` nesting.
+- **Full-screen Central Hub (`skoob_hub.lua`, `skoob_hub_pages.lua`):** bottom tab bar (`Shelf`, `Search`, `Profile`, `Queue` with offline badge), cover grid & hairline list, local sorting, background cover queue, hold context sheet, infinite pagination, scrollable profile with monthly bar chart, expandable synopsis, spoiler tap-to-reveal, and pill toggle settings.
+- **Quick Reader Popup (`skoob_popup.lua`):** compact modal inside the reader with disconnected/unlinked/linked states, circular quick actions (`Sync`, `Comment`, `Status`, `Rate`), `Details & comments`, and `Open Skoob Hub`.
+- **Adaptive Theme (`skoob_theme.lua`):** crisp grayscale e-ink, `#1D9BF0` color mode, automatic `night_mode`, and optional `common/ui/accent` interop when ZenOS is installed.
+- **21 monochrome SVG icons** in `skoob.koplugin/icons/` with text fallbacks.
+- **Dispatcher actions:** `skoob_open_panel`, `skoob_open_shelf`, `skoob_open_profile`, `skoob_sync_now`, `skoob_link_book`, `skoob_set_status`.
+- **Localization:** English base strings + **Brazilian Portuguese** in `skoob.koplugin/l10n/pt_BR.lua`.
+
+### Installation
+
+#### Via Storefront / AppStore / ZenPM
+Search for `skoob.koplugin` in **Storefront** or **AppStore**, or download `skoob.koplugin.zip` from the [Releases](https://github.com/PedroMachado1/skoob.koplugin/releases) page.
+
+#### Manual
+1. Download `skoob.koplugin.zip` from the latest release.
+2. Extract `skoob.koplugin/` into your KOReader `plugins/` directory:
+   - Kindle: `/mnt/us/koreader/plugins/skoob.koplugin/`
+   - Kobo: `/.adds/koreader/plugins/skoob.koplugin/`
+   - Android: `/sdcard/koreader/plugins/skoob.koplugin/`
+   - Linux: `~/.config/koreader/plugins/skoob.koplugin/`
+3. Restart KOReader.
+4. Open **Tools → Skoob → Open Skoob Panel** (opens the **Central Hub** outside a book, or the **Quick Popup** while reading).
+
+### Development & Tests
+
+```bash
+for f in skoob.koplugin/*.lua skoob.koplugin/l10n/*.lua tests/*.lua; do luajit -b "$f" /dev/null; done
+luajit tests/test_skoob.lua
+zip -r skoob.koplugin.zip skoob.koplugin -x "*.DS_Store"
+```
+
+---
+
+## Português (Brasil)
+
+Plugin minimalista e fluido (inspirado na filosofia **ZenLabs / ZenOS / ZenPM**) para sincronizar progresso de leitura, status da estante, avaliações, comentários e acompanhar sua **Meta Anual** do **Skoob** diretamente no **KOReader**.
+
+### Destaques da v2.0.0
+
+- **Motor gráfico direto em `paintTo` (`skoob_canvas.lua`, `skoob_scroll.lua`):** alto contraste em telas e-ink (branco puro, tinta preta, bordas finas, pílulas sólidas), rolagem vertical real (swipe, arraste parcial da scrollbar sem re-renderizar cards, botões físicos `PgFwd`/`PgBack`) e zero dependência de `VerticalGroup`/`HorizontalGroup`.
+- **Hub Central em tela cheia (`skoob_hub.lua`, `skoob_hub_pages.lua`):**
+  - **Estante:** Grade de capas grandes (3 colunas) com badges discretos nos cantos (`%`, `✓`, páginas) e Lista limpa com divisórias horizontais, filtros, ordenação local, busca, carregamento contínuo em background e menu contextual ao segurar o dedo no livro (`hold`).
+  - **Buscar:** busca no Skoob por título ou ISBN (funciona com ou sem livro aberto).
+  - **Perfil e Meta Anual:** tela rolável com avatar em cache, meta anual (ritmo atual vs ideal), Paginômetro, sequência diária, média, ritmo e gráfico mensal.
+  - **Fila offline:** badge numérico na barra inferior e envio rápido da fila pendente.
+  - **Detalhes e Configurações:** sinopse expansível, histórico/comentários com spoiler tocável para revelar e toggles em pílula.
+- **Popup rápido no leitor (`skoob_popup.lua`):** capa, progresso, 4 ações circulares (`Sincronizar`, `Comentar`, `Status`, `Avaliar`), atalho para `Detalhes e comentários` e botão `Abrir Hub Skoob`. Também exibe estado enxuto quando desconectado ou sem vínculo.
+- **Tema adaptativo e integração opcional com ZenOS (`skoob_theme.lua`):** P&B de alto contraste em e-ink, `#1D9BF0` em cor, `night_mode` automático e leitura segura de `common/ui/accent` se o ZenOS estiver ativo.
+- **21 ícones SVG monocromáticos** em `skoob.koplugin/icons/` com fallback textual.
+- **Ações no Dispatcher:** `skoob_open_panel`, `skoob_open_shelf`, `skoob_open_profile`, `skoob_sync_now`, `skoob_link_book`, `skoob_set_status`.
+- **i18n comunitário:** inglês base + catálogo **Português (Brasil)** em `skoob.koplugin/l10n/pt_BR.lua`.
+
+### Instalação
+
+1. Instale pelo **Storefront** ou **AppStore**, ou baixe `skoob.koplugin.zip` na página de [Releases](https://github.com/PedroMachado1/skoob.koplugin/releases).
+2. Caso instale manualmente, extraia a pasta `skoob.koplugin/` dentro de `plugins/` do KOReader:
+   - Kindle: `/mnt/us/koreader/plugins/skoob.koplugin/`
+   - Kobo: `/.adds/koreader/plugins/skoob.koplugin/`
+   - Android: `/sdcard/koreader/plugins/skoob.koplugin/`
+   - Linux: `~/.config/koreader/plugins/skoob.koplugin/`
+3. Reinicie o KOReader.
+4. Acesse **Ferramentas → Skoob → Abrir Painel Skoob** (fora do livro abre o **Hub Central**; dentro do livro abre o **Popup rápido**).
+
+## License
+
+[MIT](LICENSE)

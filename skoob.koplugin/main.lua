@@ -1,0 +1,2156 @@
+local ConfirmBox = require("ui/widget/confirmbox")
+local Dispatcher = require("dispatcher")
+local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
+local MultiInputDialog = require("ui/widget/multiinputdialog")
+local NetworkMgr = require("ui/network/manager")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local logger = require("logger")
+
+local Api = require("skoob_api")
+local Covers = require("skoob_covers")
+local Dialogs = require("skoob_dialogs")
+local I18n = require("skoob_i18n")
+local Settings = require("skoob_settings")
+local SkoobHub = require("skoob_hub")
+local SkoobPopup = require("skoob_popup")
+local Sync = require("skoob_sync")
+
+local _ = I18n._
+local T = I18n.T
+
+local Skoob = WidgetContainer:extend({
+    name = "skoob",
+    is_doc_only = false,
+})
+
+local SYNC_INTERVALS = { 0, 5, 15, 30, 60 }
+local SECONDS_PER_MINUTE = 60
+local PUSH_DEBOUNCE_SECONDS = 5
+local SEARCH_MIN_LENGTH = 2
+local STATS_TTL_SECONDS = 1800
+
+local STATUSES = {
+    { key = "reading", label = _("Reading") },
+    { key = "read", label = _("Read") },
+    { key = "want_to_read", label = _("Want to read") },
+    { key = "rereading", label = _("Rereading") },
+    { key = "abandoned", label = _("Abandoned") },
+}
+
+local function statusLabel(key)
+    for _i, item in ipairs(STATUSES) do
+        if item.key == key then
+            return item.label
+        end
+    end
+    return key or _("No status")
+end
+
+local function trim(text)
+    return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function formatProgress(progress_type, progress_value)
+    if progress_type == "pages" then
+        return T(_("p. %1"), tostring(progress_value))
+    end
+    return tostring(progress_value) .. "%"
+end
+
+local function extractIsbn(raw_identifiers)
+    if type(raw_identifiers) ~= "string" or raw_identifiers == "" then
+        return nil
+    end
+    local digits = raw_identifiers:gsub("[^%dXx]", "")
+    local isbn13 = digits:match("(97[89]%d%d%d%d%d%d%d%d%d%d)")
+    if isbn13 then
+        return isbn13
+    end
+    local isbn10 = raw_identifiers:match("(%d%d%d%d%d%d%d%d%d[%dXx])")
+    if isbn10 then
+        return isbn10
+    end
+    return nil
+end
+
+function Skoob:init()
+    self.settings = Settings:new()
+    self.api = Api:new(self.settings, function()
+        self:handleAuthExpired()
+    end)
+    self.sync = Sync:new(self.api, self.settings)
+    self.covers = Covers:new()
+
+    self.digest = nil
+    self.pages_turned = 0
+    self.push_task = nil
+    self.interval_task = nil
+    self.cover_task = nil
+    self.auth_notified = false
+    self.active_hub = nil
+    self.shelf_state = {
+        filter = "reading",
+        sort = "default",
+        view_mode = self.settings:shelfView(),
+        search_term = nil,
+        items = {},
+        page = 1,
+        total_pages = 1,
+        loading_more = false,
+        offline = false,
+        error = nil,
+    }
+    self.search_state = {
+        query = "",
+        items = {},
+        offline = false,
+        error = nil,
+    }
+
+    local interrupted = self.settings:takeInterruption()
+    if interrupted ~= nil then
+        logger.warn("Skoob: previous operation interrupted during", tostring(interrupted.label))
+    end
+
+    self:onDispatcherRegisterActions()
+    self.ui.menu:registerToMainMenu(self)
+end
+
+function Skoob:onDispatcherRegisterActions()
+    Dispatcher:registerAction("skoob_open_panel", {
+        category = "none",
+        event = "SkoobOpenPanel",
+        title = _("Skoob: Open Panel"),
+        general = true,
+    })
+    Dispatcher:registerAction("skoob_open_shelf", {
+        category = "none",
+        event = "SkoobOpenShelf",
+        title = _("Skoob: Open Bookshelf"),
+        general = true,
+    })
+    Dispatcher:registerAction("skoob_open_profile", {
+        category = "none",
+        event = "SkoobOpenProfile",
+        title = _("Skoob: Open Profile & Goal"),
+        general = true,
+    })
+    Dispatcher:registerAction("skoob_sync_now", {
+        category = "none",
+        event = "SkoobSyncNow",
+        title = _("Skoob: Sync now"),
+        reader = true,
+    })
+    Dispatcher:registerAction("skoob_link_book", {
+        category = "none",
+        event = "SkoobLinkBook",
+        title = _("Skoob: Link book"),
+        reader = true,
+    })
+    Dispatcher:registerAction("skoob_set_status", {
+        category = "none",
+        event = "SkoobSetStatus",
+        title = _("Skoob: Change status"),
+        reader = true,
+    })
+end
+
+function Skoob:isReaderOpen()
+    return self.ui ~= nil and self.ui.document ~= nil
+end
+
+function Skoob:isOnline()
+    return NetworkMgr:isConnected() and true or false
+end
+
+function Skoob:documentDigest()
+    if self.ui == nil or self.ui.doc_settings == nil then
+        return nil
+    end
+
+    local ok, digest = pcall(function()
+        return self.ui.doc_settings:readSetting("partial_md5_checksum")
+    end)
+
+    if ok and type(digest) == "string" and digest ~= "" then
+        return digest
+    end
+
+    return nil
+end
+
+function Skoob:docProps()
+    local props = (self.ui and self.ui.doc_props) or {}
+    local raw = {}
+    if self.ui and self.ui.document and type(self.ui.document.getProps) == "function" then
+        local ok, result = pcall(function()
+            return self.ui.document:getProps()
+        end)
+        if ok and type(result) == "table" then
+            raw = result
+        end
+    end
+    return {
+        title = trim(props.display_title or props.title or raw.title or ""),
+        author = trim(props.authors or raw.authors or ""),
+        isbn = extractIsbn(raw.identifiers or props.identifiers),
+    }
+end
+
+function Skoob:currentPercent()
+    local view = self.ui and (self.ui.paging or self.ui.rolling)
+    if view == nil then
+        return nil
+    end
+
+    local ok, percent = pcall(function()
+        return view:getLastPercent()
+    end)
+
+    if not ok or type(percent) ~= "number" then
+        return nil
+    end
+
+    return percent
+end
+
+function Skoob:currentLink()
+    return self.settings:getLink(self.digest)
+end
+
+function Skoob:userLabel()
+    local connected = self.settings:isConnected()
+    local user = self.settings:user()
+    if user and (user.name or user.username) then
+        return user.name or user.username
+    end
+    return connected and _("Connected") or _("Not connected")
+end
+
+function Skoob:handleAuthExpired()
+    self.settings:set("access_token", nil)
+    self.settings:set("refresh_token", nil)
+    if not self.auth_notified then
+        self.auth_notified = true
+        self:notify(_("Skoob session expired. Please sign in again in the Skoob Panel."), 4)
+    end
+end
+
+function Skoob:notify(text, timeout)
+    UIManager:show(InfoMessage:new({
+        text = text,
+        timeout = timeout or 3,
+    }))
+end
+
+function Skoob:cancelTask(task)
+    if task ~= nil then
+        UIManager:unschedule(task)
+    end
+    return nil
+end
+
+function Skoob:cancelAllTasks()
+    self.push_task = self:cancelTask(self.push_task)
+    self.interval_task = self:cancelTask(self.interval_task)
+    self.cover_task = self:cancelTask(self.cover_task)
+end
+
+function Skoob:scheduleCoverDownload(edition_id, cover_url)
+    if not edition_id or not Covers.isAllowedUrl(cover_url) then
+        return
+    end
+    if self.covers:cachedPath(edition_id) ~= nil or not self:isOnline() then
+        return
+    end
+    self.cover_task = self:cancelTask(self.cover_task)
+    self.cover_task = function()
+        self.cover_task = nil
+        if self:isOnline() then
+            self.covers:download(edition_id, cover_url)
+        end
+    end
+    UIManager:scheduleIn(0.3, self.cover_task)
+end
+
+function Skoob:schedulePush()
+    if not self.settings:isConnected() or not self.settings:isEnabled("auto_sync", true) then
+        return
+    end
+    if self:currentLink() == nil then
+        return
+    end
+
+    self.push_task = self:cancelTask(self.push_task)
+    self.push_task = function()
+        self.push_task = nil
+        self:syncCurrentBook({ silent = true })
+    end
+    UIManager:scheduleIn(PUSH_DEBOUNCE_SECONDS, self.push_task)
+end
+
+function Skoob:scheduleIntervalSync()
+    self.interval_task = self:cancelTask(self.interval_task)
+    if not self.settings:isConnected() or not self.settings:isEnabled("auto_sync", true) then
+        return
+    end
+
+    local minutes = self.settings:syncIntervalMinutes()
+    if minutes == nil or minutes <= 0 then
+        return
+    end
+
+    self.interval_task = function()
+        self.interval_task = nil
+        if self:isReaderOpen() then
+            self:syncCurrentBook({ silent = true })
+            self:flushOutboxQuietly()
+            self:scheduleIntervalSync()
+        end
+    end
+    UIManager:scheduleIn(minutes * SECONDS_PER_MINUTE, self.interval_task)
+end
+
+function Skoob:onReaderReady()
+    self.digest = self:documentDigest()
+    self.pages_turned = 0
+    if self.digest ~= nil then
+        local link = self:currentLink()
+        if link ~= nil and link.cover_filename then
+            self:scheduleCoverDownload(link.edition_id, link.cover_filename)
+        end
+        self:scheduleIntervalSync()
+    end
+end
+
+function Skoob:trackPageTurn()
+    if not self:isReaderOpen() or self.digest == nil then
+        return
+    end
+    if not self.settings:isConnected() or not self.settings:isEnabled("auto_sync", true) then
+        return
+    end
+    if self:currentLink() == nil then
+        return
+    end
+
+    self.pages_turned = self.pages_turned + 1
+    if self.pages_turned >= self.settings:pagesBeforePush() then
+        self.pages_turned = 0
+        self:schedulePush()
+    end
+end
+
+function Skoob:onPageUpdate()
+    self:trackPageTurn()
+end
+
+function Skoob:onPosUpdate()
+    self:trackPageTurn()
+end
+
+function Skoob:leaveQuietly()
+    self:cancelAllTasks()
+    if self:isReaderOpen() and self.digest ~= nil and self.settings:isConnected() then
+        if self.settings:isEnabled("auto_sync", true) and self:currentLink() ~= nil then
+            self:syncCurrentBook({ silent = true, leaving = true })
+        end
+    end
+end
+
+function Skoob:onCloseDocument()
+    self:leaveQuietly()
+    self.digest = nil
+end
+
+function Skoob:onSuspend()
+    self:leaveQuietly()
+end
+
+function Skoob:onRequestSuspend()
+    self:leaveQuietly()
+end
+
+function Skoob:onResume()
+    if self:isReaderOpen() then
+        self:scheduleIntervalSync()
+        self:flushOutboxQuietly()
+    end
+end
+
+function Skoob:onRequestResume()
+    self:onResume()
+end
+
+function Skoob:onEndOfBook()
+    if not self.settings:isConnected() or not self.settings:isEnabled("finish_at_end", true) then
+        return
+    end
+    if self.digest == nil or self:currentLink() == nil then
+        return
+    end
+
+    self:syncCurrentBook({ silent = true, force = true })
+    local res = self.sync:setStatus(self.digest, "read", {
+        offline = not self:isOnline(),
+    })
+    if res.state == "sent" or res.state == "queued" then
+        self:showRatingDialog(res.state == "sent"
+            and _("Book marked as Read! Rate it now?")
+            or _("'Read' status saved offline. Rate it now?"))
+    end
+end
+
+function Skoob:onNetworkConnected()
+    self.api:clearBackoff()
+    self:flushOutboxQuietly()
+    if self:isReaderOpen() and self.digest ~= nil and self:currentLink() ~= nil then
+        if self.settings:isEnabled("auto_sync", true) then
+            self:syncCurrentBook({ silent = true })
+        end
+    end
+end
+
+function Skoob:onSkoobOpenPanel()
+    self:showPanel()
+end
+
+function Skoob:onSkoobOpenShelf()
+    self:showBookshelf("reading", 1)
+end
+
+function Skoob:onSkoobOpenProfile()
+    self:showProfile()
+end
+
+function Skoob:onSkoobSyncNow()
+    self:syncCurrentBook({ force = true })
+end
+
+function Skoob:onSkoobLinkBook()
+    self:showSearchDialog()
+end
+
+function Skoob:onSkoobSetStatus()
+    self:showStatusDialog()
+end
+
+function Skoob:refreshStats(force)
+    if not self.settings:isConnected() then
+        return nil
+    end
+
+    local cached = self.settings:statsCache()
+    local now = os.time()
+    if not force and cached ~= nil and (now - (tonumber(cached.fetched_at) or 0)) < STATS_TTL_SECONDS then
+        return cached
+    end
+
+    if not self:isOnline() then
+        return cached
+    end
+
+    local year = tonumber(os.date("%Y", now))
+    local stats_data = self.api:getStatistics(year)
+    local goal_data = self.api:getReadingGoal(year)
+
+    local next_cache = cached or {}
+    next_cache.year = year
+
+    if type(stats_data) == "table" then
+        if stats_data.current_year then
+            next_cache.year = stats_data.current_year
+        end
+        if type(stats_data.pagemeter) == "table" then
+            next_cache.pages_read = stats_data.pagemeter.value
+            next_cache.pages_info = stats_data.pagemeter.info
+        end
+        if type(stats_data.daily_streak) == "table" then
+            next_cache.streak = stats_data.daily_streak.value
+            next_cache.streak_info = stats_data.daily_streak.info
+        end
+        if type(stats_data.average_rating) == "table" then
+            next_cache.average_rating = stats_data.average_rating.value
+            next_cache.average_rating_info = stats_data.average_rating.info
+        end
+        if type(stats_data.reading_rhythm) == "table" then
+            local rv = stats_data.reading_rhythm.value
+            local rd = stats_data.reading_rhythm.value_description
+            local ri = stats_data.reading_rhythm.info
+            local txt = trim((rv and tostring(rv) or "") .. " " .. (rd and tostring(rd) or ""))
+            if ri and tostring(ri) ~= "" then
+                txt = txt ~= "" and (txt .. " • " .. tostring(ri)) or tostring(ri)
+            end
+            next_cache.reading_rhythm = txt
+        end
+        if type(stats_data.month_reads) == "table" and type(stats_data.month_reads.items) == "table" then
+            next_cache.month_reads = stats_data.month_reads.items
+        end
+    end
+
+    if type(goal_data) == "table" and type(goal_data.reading_goal) == "table" then
+        local g = goal_data.reading_goal
+        next_cache.goal_pct = g.percentage
+        next_cache.goal_books = g.books_read
+        next_cache.goal_read_pages = g.read_pages
+        next_cache.goal_total_pages = g.total_pages
+        next_cache.goal_current_pace = g.current_pace
+        next_cache.goal_ideal_pace = g.ideal_pace
+    end
+
+    if type(stats_data) == "table" or type(goal_data) == "table" then
+        next_cache.fetched_at = now
+        self.settings:setStatsCache(next_cache)
+    end
+
+    return next_cache
+end
+
+function Skoob:progressSummary(link, percent)
+    local ptype, pval = Sync.computeProgress(self.settings:progressMode(), percent, link and link.pages)
+    local pct = math.floor(math.max(0, math.min(1, tonumber(percent) or 0)) * 100 + 0.5)
+    if ptype == "pages" and link and tonumber(link.pages) and tonumber(link.pages) > 0 then
+        return T(_("%1 of %2 pages • %3%"), tostring(pval), tostring(math.floor(tonumber(link.pages))), tostring(pct))
+    end
+    return T(_("%1% complete"), tostring(pct))
+end
+
+function Skoob:buildSettingsRows(on_change)
+    local mode = self.settings:progressMode()
+    local auto_sync = self.settings:isEnabled("auto_sync", true)
+    local finish_end = self.settings:isEnabled("finish_at_end", true)
+    local interval = self.settings:syncIntervalMinutes()
+    local shelf_view = self.settings:shelfView()
+
+    local rows = {
+        {
+            key = "progress_mode",
+            kind = "choice",
+            label = _("Progress format"),
+            value_label = mode == "pages" and _("Pages") or "%",
+            on_tap = function()
+                self.settings:setProgressMode(mode == "pages" and "percentage" or "pages")
+                if on_change then on_change() end
+            end,
+        },
+        {
+            key = "auto_sync",
+            kind = "toggle",
+            label = _("Auto-sync"),
+            value_bool = auto_sync,
+            on_tap = function()
+                self.settings:toggle("auto_sync", true)
+                self:scheduleIntervalSync()
+                if on_change then on_change() end
+            end,
+        },
+        {
+            key = "finish_at_end",
+            kind = "toggle",
+            label = _("Mark as 'Read' at end"),
+            value_bool = finish_end,
+            on_tap = function()
+                self.settings:toggle("finish_at_end", true)
+                if on_change then on_change() end
+            end,
+        },
+        {
+            key = "sync_interval",
+            kind = "choice",
+            label = _("Sync interval"),
+            value_label = interval == 0 and _("Disabled") or (tostring(interval) .. "m"),
+            on_tap = function()
+                local next_val = SYNC_INTERVALS[1]
+                for i, v in ipairs(SYNC_INTERVALS) do
+                    if v == interval then
+                        next_val = SYNC_INTERVALS[(i % #SYNC_INTERVALS) + 1]
+                        break
+                    end
+                end
+                self.settings:setSyncIntervalMinutes(next_val)
+                self:scheduleIntervalSync()
+                if on_change then on_change() end
+            end,
+        },
+        {
+            key = "shelf_view",
+            kind = "choice",
+            label = _("Default shelf view"),
+            value_label = shelf_view == "grid" and _("Grid") or _("List"),
+            on_tap = function()
+                local next_view = shelf_view == "grid" and "list" or "grid"
+                self.settings:setShelfView(next_view)
+                self.shelf_state.view_mode = next_view
+                if on_change then on_change() end
+            end,
+        },
+    }
+    if self.settings:isConnected() then
+        rows[#rows + 1] = {
+            key = "disconnect",
+            kind = "action",
+            danger = true,
+            label = _("Disconnect"),
+            on_tap = function()
+                UIManager:show(ConfirmBox:new({
+                    text = _("Disconnect from Skoob and clear tokens, links, and offline queue?"),
+                    ok_text = _("Disconnect"),
+                    cancel_text = _("Cancel"),
+                    ok_callback = function()
+                        self.settings:disconnect()
+                        self.shelf_state.items = {}
+                        self.shelf_state.page = 1
+                        self.shelf_state.total_pages = 1
+                        self.shelf_state.search_term = nil
+                        self.shelf_state.loading_more = false
+                        self.search_state.items = {}
+                        self.search_state.query = ""
+                        self:cancelAllTasks()
+                        self:notify(_("Disconnected from Skoob."), 3)
+                        if self.active_hub then
+                            self.active_hub:cancelCoverQueue()
+                            self.active_hub:update({
+                                connected = false,
+                                user = {},
+                                avatar_path = nil,
+                                stats = nil,
+                                shelf = { items = {}, page = 1, total_pages = 1, search_term = nil, loading_more = false },
+                                search = { items = {}, query = "" },
+                                page_stack = {},
+                                outbox = {},
+                                pending_count = 0,
+                            })
+                        end
+                    end,
+                }))
+            end,
+        }
+    end
+    return rows
+end
+
+local function shallowCopy(tbl)
+    local out = {}
+    for k, v in pairs(tbl or {}) do
+        out[k] = v
+    end
+    return out
+end
+
+function Skoob:openHub(opts)
+    opts = opts or {}
+    local connected = self.settings:isConnected()
+    local user = self.settings:user() or {}
+    local outbox = self.settings:outbox()
+    local avatar_path = (user.id and self.covers:cachedAvatarPath(user.id)) or nil
+    local stats = connected and self.settings:statsCache() or nil
+    local active_tab = opts.tab or (self.active_hub and self.active_hub.active_tab) or "shelf"
+    local can_link = self.digest ~= nil
+    self.shelf_state.view_mode = self.settings:shelfView()
+    self.shelf_state.can_link = can_link
+    self.search_state.can_link = can_link
+
+    local old_hub = self.active_hub
+    if old_hub then
+        pcall(function() old_hub:cancelCoverQueue() end)
+    end
+
+    local hub
+    hub = SkoobHub:new({
+        connected = connected,
+        user_label = self:userLabel(),
+        user = user,
+        avatar_path = avatar_path,
+        stats = stats,
+        profile_offline = opts.profile_offline == true,
+        outbox = outbox,
+        pending_count = #outbox,
+        active_tab = active_tab,
+        page_stack = opts.page_stack or {},
+        return_to_reader = opts.return_to_reader == true,
+        shelf = shallowCopy(self.shelf_state),
+        search = shallowCopy(self.search_state),
+        settings_rows = self:buildSettingsRows(function()
+            if self.active_hub == hub then
+                local top = hub:currentPage()
+                if top and top.name == "settings" then
+                    top.data.rows = self:buildSettingsRows(top.data.on_change)
+                end
+                hub:update({
+                    settings_rows = self:buildSettingsRows(),
+                    shelf = { view_mode = self.settings:shelfView() },
+                })
+            end
+        end),
+        status_label_fn = statusLabel,
+        get_cover_fn = function(book)
+            return book.edition_id and self.covers:cachedPath(book.edition_id) or nil
+        end,
+        get_progress_fn = function(book)
+            return self:linkedProgressForEdition(book.edition_id)
+        end,
+        download_cover_fn = function(edition_id, cover_url)
+            if not self:isOnline() then
+                return false, "offline"
+            end
+            if not Covers.isAllowedUrl(cover_url) then
+                return false
+            end
+            return self.covers:download(edition_id, cover_url) ~= nil
+        end,
+        on_tab_change = function(tab_id)
+            local is_conn = self.settings:isConnected()
+            if tab_id == "shelf" and is_conn and #self.shelf_state.items == 0 then
+                self:loadBookshelfPage(self.shelf_state.filter, 1, self.shelf_state.search_term, false)
+            elseif tab_id == "profile" and is_conn then
+                self:refreshHubProfile(false)
+            elseif tab_id == "queue" then
+                local ob = self.settings:outbox()
+                hub:update({ outbox = ob, pending_count = #ob })
+            end
+        end,
+        on_header_menu = function()
+            local acts = {}
+            if self.settings:isConnected() then
+                acts[#acts + 1] = {
+                    id = "refresh",
+                    label = _("Refresh"),
+                    icon = "sync",
+                    callback = function()
+                        if hub.active_tab == "profile" then
+                            self:refreshHubProfile(true)
+                        else
+                            self:loadBookshelfPage(self.shelf_state.filter, 1, self.shelf_state.search_term, false)
+                        end
+                    end,
+                }
+            end
+            if self.settings:isConnected() and self:isReaderOpen() and self.digest ~= nil and self:currentLink() ~= nil then
+                acts[#acts + 1] = {
+                    id = "change_link",
+                    label = _("Change linked edition"),
+                    icon = "link",
+                    callback = function()
+                        self:showSearchDialog()
+                    end,
+                }
+                acts[#acts + 1] = {
+                    id = "unlink",
+                    label = _("Unlink this book"),
+                    icon = "close",
+                    callback = function()
+                        self.settings:setLink(self.digest, nil)
+                        self:notify(_("Book unlinked."), 2)
+                    end,
+                }
+            end
+            acts[#acts + 1] = {
+                id = "settings",
+                label = _("Settings"),
+                icon = "settings",
+                callback = function()
+                    self:showSettingsDialog()
+                end,
+            }
+            if not self.settings:isConnected() then
+                acts[#acts + 1] = {
+                    id = "login",
+                    label = _("Sign in to Skoob"),
+                    icon = "profile",
+                    callback = function() self:showLoginDialog() end,
+                }
+            end
+            acts[#acts + 1] = {
+                id = "close",
+                label = _("Close Skoob"),
+                icon = "close",
+                callback = function()
+                    hub:onClose()
+                end,
+            }
+            UIManager:show(Dialogs.ActionsSheet:new({ title = "Skoob", actions = acts }))
+        end,
+        on_shelf_filter_prompt = function()
+            local filters = {
+                { key = "reading", label = _("Reading") },
+                { key = "want_to_read", label = _("Want to read") },
+                { key = "read", label = _("Read (plural)") },
+                { key = "rereading", label = _("Rereading") },
+                { key = "abandoned", label = _("Abandoned") },
+                { key = "all", label = _("All") },
+            }
+            UIManager:show(Dialogs.ShelfFilterSheet:new({
+                filters = filters,
+                active_filter = self.shelf_state.filter,
+                on_select = function(key)
+                    self:loadBookshelfPage(key, 1, self.shelf_state.search_term, false)
+                end,
+            }))
+        end,
+        on_shelf_sort_prompt = function()
+            UIManager:show(Dialogs.SortSheet:new({
+                options = {
+                    { key = "default", label = _("Default order") },
+                    { key = "title", label = _("Title") },
+                    { key = "author", label = _("Author") },
+                    { key = "rating", label = _("Rating") },
+                    { key = "pages", label = _("Pages") },
+                },
+                active_sort = self.shelf_state.sort,
+                on_select = function(key)
+                    self.shelf_state.sort = key
+                    hub:update({ shelf = { sort = key, reset_scroll = false } })
+                end,
+            }))
+        end,
+        on_shelf_toggle_view = function(next_mode)
+            self.settings:setShelfView(next_mode)
+            self.shelf_state.view_mode = next_mode
+            hub:update({ shelf = { view_mode = next_mode, reset_scroll = true } })
+        end,
+        on_shelf_search = function()
+            self:showShelfSearchDialog(self.shelf_state.filter)
+        end,
+        on_shelf_clear_search = function()
+            self:loadBookshelfPage(self.shelf_state.filter, 1, nil, false)
+        end,
+        on_shelf_retry = function()
+            self:loadBookshelfPage(self.shelf_state.filter, 1, self.shelf_state.search_term, false)
+        end,
+        on_shelf_load_more = function()
+            if self.shelf_state.loading_more then
+                return
+            end
+            if not self:isOnline() then
+                return
+            end
+            local next_page = (tonumber(self.shelf_state.page) or 1) + 1
+            if next_page > (tonumber(self.shelf_state.total_pages) or 1) then
+                return
+            end
+            self.shelf_state.loading_more = true
+            UIManager:scheduleIn(0.01, function()
+                self:loadBookshelfPage(self.shelf_state.filter, next_page, self.shelf_state.search_term, true)
+            end)
+        end,
+        on_shelf_book_tap = function(book)
+            self:showBookDetail(book)
+        end,
+        on_shelf_book_hold = function(book)
+            self:showShelfBookActions(book)
+        end,
+        on_search_prompt = function()
+            self:showSearchDialog()
+        end,
+        on_search_select = function(book)
+            self:showBookDetail(book)
+        end,
+        on_search_link = function(book)
+            self:linkBook(book)
+            local ob = self.settings:outbox()
+            hub:update({ outbox = ob, pending_count = #ob })
+            self:showBookDetail(book)
+        end,
+        on_profile_refresh = function()
+            self:refreshHubProfile(true)
+        end,
+        on_queue_flush = function()
+            self:showFlushOutbox()
+            local ob = self.settings:outbox()
+            hub:update({ outbox = ob, pending_count = #ob })
+        end,
+        on_login = function()
+            self:showLoginDialog()
+        end,
+        on_open_settings = function()
+            self:showSettingsDialog()
+        end,
+        on_close = opts.on_close,
+        on_widget_closed = function(closed)
+            if self.active_hub == closed then
+                self.active_hub = nil
+            end
+        end,
+    })
+
+    self.active_hub = hub
+    if old_hub then
+        UIManager:close(old_hub)
+    end
+    UIManager:show(hub)
+    if opts.enqueue_covers ~= false then
+        if active_tab == "shelf" and #(self.shelf_state.items or {}) > 0 then
+            hub:enqueueMissingCovers(self.shelf_state.items)
+        elseif active_tab == "search" and #(self.search_state.items or {}) > 0 then
+            hub:enqueueMissingCovers(self.search_state.items)
+        end
+    end
+    return hub
+end
+
+function Skoob:loadBookshelfPage(filter, page, search_term, append)
+    local shelf_filter = filter or "reading"
+    local shelf_page = page or 1
+    self.shelf_state.filter = shelf_filter
+    self.shelf_state.search_term = search_term
+
+    if not self:isOnline() then
+        self.shelf_state.offline = true
+        self.shelf_state.error = nil
+        self.shelf_state.loading_more = false
+        if self.active_hub then
+            self.active_hub:update({
+                shelf = {
+                    filter = shelf_filter,
+                    search_term = search_term,
+                    offline = true,
+                    error = nil,
+                    loading_more = false,
+                    reset_scroll = not append,
+                },
+            })
+        end
+        return false
+    end
+
+    local res, status, err
+    if append then
+        res, status, err = self.api:getBookshelf(shelf_filter, shelf_page, SkoobHub.SHELF_LIMIT, "all", search_term, "title")
+    else
+        res, status, err = Dialogs.withLoading(_("Loading bookshelf…"), function()
+            return self.api:getBookshelf(shelf_filter, shelf_page, SkoobHub.SHELF_LIMIT, "all", search_term, "title")
+        end)
+    end
+    self.shelf_state.loading_more = false
+
+    if res == nil then
+        self.shelf_state.offline = false
+        self.shelf_state.error = tostring(err or status or _("error"))
+        if self.active_hub then
+            self.active_hub:update({
+                shelf = {
+                    filter = shelf_filter,
+                    search_term = search_term,
+                    offline = false,
+                    error = self.shelf_state.error,
+                    loading_more = false,
+                    reset_scroll = false,
+                },
+            })
+        end
+        return false
+    end
+
+    local fetched = type(res.items) == "table" and res.items or {}
+    local merged
+    if append and type(self.shelf_state.items) == "table" then
+        merged = {}
+        for i, item in ipairs(self.shelf_state.items) do
+            merged[i] = item
+        end
+        for _i, item in ipairs(fetched) do
+            merged[#merged + 1] = item
+        end
+    else
+        merged = fetched
+    end
+
+    self.shelf_state.items = merged
+    self.shelf_state.page = shelf_page
+    self.shelf_state.total_pages = tonumber(res.total_pages) or 1
+    self.shelf_state.offline = false
+    self.shelf_state.error = nil
+
+    if self.active_hub then
+        self.active_hub._load_more_requested_page = nil
+        self.active_hub:update({
+            shelf = {
+                filter = shelf_filter,
+                search_term = search_term,
+                items = merged,
+                page = shelf_page,
+                total_pages = self.shelf_state.total_pages,
+                offline = false,
+                error = nil,
+                loading_more = false,
+                reset_scroll = not append,
+            },
+        })
+        self.active_hub:enqueueMissingCovers(fetched)
+    end
+    return true
+end
+
+function Skoob:refreshHubProfile(force)
+    local user = self.settings:user() or {}
+    local stats = self.settings:statsCache()
+    local offline = not self:isOnline()
+
+    if not offline and (force or stats == nil or stats.month_reads == nil) then
+        stats = Dialogs.withLoading(_("Loading profile…"), function()
+            if force or user.photo_filename == nil then
+                local me = self.api:getMe()
+                if type(me) == "table" then
+                    user = {
+                        id = me.id and tostring(me.id) or user.id,
+                        name = me.name or user.name,
+                        username = me.username or user.username,
+                        photo_filename = me.photo_filename or user.photo_filename,
+                        bio = me.bio or me.about or user.bio,
+                    }
+                    self.settings:setUser(user)
+                end
+            end
+            if user.id and Covers.isAllowedUrl(user.photo_filename) and self.covers:cachedAvatarPath(user.id) == nil then
+                self.covers:downloadAvatar(user.id, user.photo_filename)
+            end
+            return self:refreshStats(force)
+        end)
+    else
+        stats = self:refreshStats(false)
+    end
+
+    local avatar_path = user.id and self.covers:cachedAvatarPath(user.id) or nil
+    if self.active_hub then
+        self.active_hub:update({
+            user = user,
+            avatar_path = avatar_path,
+            stats = stats,
+            profile_offline = offline and stats == nil,
+        })
+    end
+    return stats, user, avatar_path, offline and stats == nil
+end
+
+function Skoob:showShelfBookActions(book)
+    if not book or not book.edition_id then
+        return
+    end
+    local edition_id = tonumber(book.edition_id)
+    local cur_link = self:currentLink()
+    local is_linked = cur_link ~= nil and tonumber(cur_link.edition_id) == edition_id
+    local actions = {
+        {
+            id = "details",
+            label = _("Details"),
+            icon = "detail",
+            callback = function() self:showBookDetail(book) end,
+        },
+        {
+            id = "status",
+            label = _("Status"),
+            icon = "status",
+            callback = function()
+                self:showStatusDialog({
+                    edition_id = edition_id,
+                    title = book.title,
+                    status = book.status,
+                    is_linked = is_linked,
+                }, function(result)
+                    if result and result.ok and result.status then
+                        book.status = result.status
+                        for _i, item in ipairs(self.shelf_state.items or {}) do
+                            if tonumber(item.edition_id) == edition_id then
+                                item.status = result.status
+                            end
+                        end
+                    end
+                    if self.active_hub then self.active_hub:refresh() end
+                end)
+            end,
+        },
+        {
+            id = "rate",
+            label = _("Rate"),
+            icon = "star",
+            callback = function()
+                self:showRatingDialog(nil, {
+                    edition_id = edition_id,
+                    title = book.title,
+                    rating = book.rating,
+                    is_linked = is_linked,
+                }, function(result)
+                    if result and result.ok and result.rating ~= nil then
+                        book.rating = result.rating
+                        for _i, item in ipairs(self.shelf_state.items or {}) do
+                            if tonumber(item.edition_id) == edition_id then
+                                item.rating = result.rating
+                            end
+                        end
+                    end
+                    if self.active_hub then self.active_hub:refresh() end
+                end)
+            end,
+        },
+    }
+    if is_linked then
+        actions[#actions + 1] = {
+            id = "comment",
+            label = _("Comment"),
+            icon = "comment",
+            callback = function() self:showCommentUpdateDialog() end,
+        }
+        actions[#actions + 1] = {
+            id = "sync",
+            label = _("Sync now"),
+            icon = "sync",
+            callback = function()
+                self:syncCurrentBook({ force = true })
+                if self.active_hub then self.active_hub:refresh() end
+            end,
+        }
+    elseif self.digest ~= nil then
+        actions[#actions + 1] = {
+            id = "link",
+            label = _("Link this edition"),
+            icon = "link",
+            callback = function()
+                self:linkBook(book)
+                if self.active_hub then self.active_hub:refresh() end
+            end,
+        }
+    end
+    UIManager:show(Dialogs.BookContextSheet:new({
+        book = book,
+        cover_path = self.covers:cachedPath(edition_id),
+        status_label = statusLabel(book.status),
+        actions = actions,
+    }))
+end
+
+function Skoob:showPanel(force_stats)
+    local in_reader = self:isReaderOpen() and self.digest ~= nil
+    if not in_reader then
+        self:openHub({ tab = "shelf" })
+        if self.settings:isConnected() then
+            self:loadBookshelfPage(self.shelf_state.filter or "reading", 1, self.shelf_state.search_term, false)
+        end
+        return
+    end
+
+    local connected = self.settings:isConnected()
+    local link = self:currentLink()
+    local props = self:docProps()
+    local percent = self:currentPercent() or 0
+
+    local cover_path = nil
+    local cover_image = nil
+    if link ~= nil and link.edition_id ~= nil then
+        cover_path = self.covers:cachedPath(link.edition_id)
+        if cover_path == nil and link.cover_filename then
+            self:scheduleCoverDownload(link.edition_id, link.cover_filename)
+        end
+    end
+    if cover_path == nil then
+        cover_image = self.covers:localCoverImage(self.ui)
+    end
+
+    local popup = SkoobPopup:new({
+        connected = connected,
+        user_label = self:userLabel(),
+        link = link,
+        doc_title = props.title,
+        doc_author = props.author,
+        status_label = link and statusLabel(link.status) or nil,
+        percent = percent,
+        progress_summary = link and self:progressSummary(link, percent) or nil,
+        cover_path = cover_path,
+        cover_image = cover_image,
+        pending_count = #self.settings:outbox(),
+        on_login = function() self:showLoginDialog() end,
+        on_sync = function()
+            self:syncCurrentBook({ force = true })
+            self:showPanel(false)
+        end,
+        on_comment = function()
+            self:showCommentUpdateDialog(function() self:showPanel(false) end)
+        end,
+        on_status = function()
+            self:showStatusDialog(nil, function() self:showPanel(false) end)
+        end,
+        on_rate = function()
+            self:showRatingDialog(nil, nil, function() self:showPanel(false) end)
+        end,
+        on_details = link and function()
+            self:showBookDetail(link, { direct_from_reader = true })
+        end or nil,
+        on_link = function()
+            self:openHub({ tab = "search" })
+            self:showSearchDialog()
+        end,
+        on_open_hub = function()
+            self:openHub({ tab = "shelf" })
+            if self.settings:isConnected() then
+                self:loadBookshelfPage(self.shelf_state.filter or "reading", 1, self.shelf_state.search_term, false)
+            end
+        end,
+    })
+    UIManager:show(popup)
+end
+
+function Skoob:showProfile(force, return_fn)
+    if not self.settings:isConnected() then
+        self:openHub({ tab = "shelf", on_close = return_fn })
+        return
+    end
+    local hub = self.active_hub
+    if hub == nil then
+        hub = self:openHub({ tab = "profile", on_close = return_fn })
+    else
+        hub.page_stack = {}
+        hub.active_tab = "profile"
+    end
+    self:refreshHubProfile(force)
+end
+
+function Skoob:syncCurrentBook(opts)
+    opts = opts or {}
+    if not self.settings:isConnected() then
+        if not opts.silent then
+            self:notify(_("Connect your Skoob account first."), 3)
+        end
+        return
+    end
+    if self.digest == nil or self:currentLink() == nil then
+        if not opts.silent then
+            self:notify(_("Link this book to a Skoob edition before syncing."), 3)
+        end
+        return
+    end
+
+    local percent = self:currentPercent()
+    if percent == nil then
+        if not opts.silent then
+            self:notify(_("Could not read current book progress."), 3)
+        end
+        return
+    end
+
+    local timeout = opts.leaving and Api.LEAVING_TIMEOUT or nil
+    local online = self:isOnline()
+    local flush_info = nil
+    if online and not opts.leaving then
+        flush_info = self.sync:flushOutbox({ timeout = timeout })
+    end
+
+    local res = self.sync:pushProgress(self.digest, percent, {
+        force = opts.force,
+        text = opts.text,
+        is_spoiler = opts.is_spoiler,
+        offline = not online,
+        timeout = timeout,
+        api_options = opts.leaving and { skip_history_lookup = true } or nil,
+    })
+
+    if opts.silent then
+        return res
+    end
+
+    if res.state == "sent" then
+        local action_txt = res.updated and _("Progress updated on Skoob: %1.") or _("Progress sent to Skoob: %1.")
+        local msg = T(action_txt, formatProgress(res.progress_type, res.progress_value))
+        if flush_info and flush_info.sent > 0 then
+            msg = msg .. "\n" .. T(_("Offline queue sent: %1 item(s)."), tostring(flush_info.sent))
+        end
+        self:notify(msg, 3)
+    elseif res.state == "unchanged" then
+        self:notify(T(_("Progress already synced (%1)."), formatProgress(res.progress_type, res.progress_value)), 2)
+    elseif res.state == "queued" then
+        self:notify(T(_("Saved to offline queue (%1). Will send when back online."), formatProgress(res.progress_type, res.progress_value)), 3)
+    elseif res.state == "auth_failed" then
+        self:notify(_("Authentication failed. Please sign in to Skoob again."), 4)
+    else
+        self:notify(T(_("Could not sync (HTTP %1)."), tostring(res.status or "?")), 4)
+    end
+
+    return res
+end
+
+function Skoob:flushOutboxQuietly()
+    if not self.settings:isConnected() or not self:isOnline() then
+        return
+    end
+    if #self.settings:outbox() == 0 then
+        return
+    end
+    self.sync:flushOutbox()
+end
+
+function Skoob:showFlushOutbox()
+    local pending = #self.settings:outbox()
+    if pending == 0 then
+        self:notify(_("Offline queue is empty."), 2)
+        return
+    end
+    if not self:isOnline() then
+        self:notify(T(_("Offline. %1 item(s) waiting in queue."), tostring(pending)), 3)
+        return
+    end
+
+    local res = self.sync:flushOutbox()
+    if res.auth_failed then
+        self:notify(_("Auth failed while sending queue. Please sign in again."), 4)
+        return
+    end
+    self:notify(T(_("Queue processed: %1 sent, %2 pending, %3 dropped."),
+        tostring(res.sent), tostring(res.remaining), tostring(res.dropped)), 3)
+end
+
+function Skoob:showLoginDialog()
+    local dialog
+    dialog = MultiInputDialog:new({
+        title = _("Sign in to Skoob"),
+        fields = {
+            {
+                text = "",
+                hint = _("E-mail"),
+            },
+            {
+                text = "",
+                hint = _("Password"),
+                text_type = "password",
+            },
+        },
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Sign in"),
+                    is_enter_default = true,
+                    callback = function()
+                        local fields = dialog:getFields()
+                        local email = trim(fields and fields[1])
+                        local password = tostring(fields and fields[2] or "")
+                        if email == "" or password == "" then
+                            self:notify(_("Enter your e-mail and password."), 2)
+                            return
+                        end
+                        UIManager:close(dialog)
+                        self:performLogin(email, password)
+                    end,
+                },
+            },
+        },
+    })
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Skoob:performLogin(email, password)
+    if not self:isOnline() then
+        self:notify(_("Connect to the internet to sign in to Skoob."), 3)
+        return
+    end
+
+    local data, status, err = Dialogs.withLoading(_("Signing in to Skoob…"), function()
+        return self.api:signIn(email, password)
+    end)
+    if data == nil then
+        self:notify(T(_("Sign-in failed (%1)."), tostring(err or status or _("error"))), 4)
+        return
+    end
+
+    self.auth_notified = false
+    local me = self.api:getMe()
+    if type(me) == "table" then
+        self.settings:setUser({
+            id = me.id and tostring(me.id) or (data.id and tostring(data.id) or nil),
+            name = me.name,
+            username = me.username,
+            photo_filename = me.photo_filename,
+            bio = me.bio or me.about,
+        })
+    end
+
+    self:refreshStats(true)
+    local user = self.settings:user()
+    local label = (user and (user.name or user.username)) or email
+    self:notify(T(_("Connected to Skoob as %1."), label), 3)
+    self:showPanel(false)
+end
+
+function Skoob:showSearchDialog()
+    if not self.settings:isConnected() then
+        self:openHub({ tab = "shelf" })
+        return
+    end
+
+    local default_query = self.search_state.query or ""
+    if default_query == "" and self.digest ~= nil then
+        local props = self:docProps()
+        default_query = props.isbn or props.title or ""
+    end
+
+    local dialog
+    dialog = InputDialog:new({
+        title = _("Search book on Skoob"),
+        input = default_query,
+        input_hint = _("Title or ISBN"),
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Search"),
+                    is_enter_default = true,
+                    callback = function()
+                        local query = trim(dialog:getInputText())
+                        if #query < SEARCH_MIN_LENGTH then
+                            self:notify(_("Type at least 2 characters."), 2)
+                            return
+                        end
+                        UIManager:close(dialog)
+                        self:performBookSearch(query)
+                    end,
+                },
+            },
+        },
+    })
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Skoob:performBookSearch(query)
+    if not self.active_hub then
+        self:openHub({ tab = "search" })
+    else
+        self.active_hub.page_stack = {}
+        self.active_hub.active_tab = "search"
+    end
+
+    if not self:isOnline() then
+        self.search_state = {
+            query = query,
+            items = {},
+            can_link = self.digest ~= nil,
+            offline = true,
+            error = nil,
+        }
+        self.active_hub:update({ active_tab = "search", search = self.search_state })
+        return
+    end
+
+    local res, status, err = Dialogs.withLoading(_("Searching Skoob…"), function()
+        return self.api:searchBooks(query, 1, 20)
+    end)
+    if res == nil then
+        self:notify(T(_("Search failed (%1)."), tostring(err or status or _("error"))), 4)
+        self.search_state = {
+            query = query,
+            items = {},
+            can_link = self.digest ~= nil,
+            offline = false,
+            error = tostring(err or status or _("error")),
+        }
+        self.active_hub:update({ active_tab = "search", search = self.search_state })
+        return
+    end
+
+    local items = type(res.items) == "table" and res.items or {}
+    self.search_state = {
+        query = query,
+        items = items,
+        can_link = self.digest ~= nil,
+        offline = false,
+        error = nil,
+    }
+    self.active_hub:update({ active_tab = "search", search = self.search_state })
+    self.active_hub:enqueueMissingCovers(items)
+end
+
+function Skoob:linkBook(book)
+    if self.digest == nil or book == nil or book.edition_id == nil then
+        return
+    end
+
+    local link = {
+        edition_id = tonumber(book.edition_id),
+        title = book.title or book.book_title,
+        author = book.author,
+        pages = tonumber(book.pages),
+        status = book.status,
+        rating = tonumber(book.rating),
+        cover_filename = book.cover_filename,
+        synced_at = nil,
+    }
+    self.settings:setLink(self.digest, link)
+    self:scheduleIntervalSync()
+
+    if self:isOnline() then
+        local options = self.api:getBookOptions(link.edition_id)
+        if type(options) == "table" then
+            if tonumber(options.pages) and tonumber(options.pages) > 0 then
+                link.pages = tonumber(options.pages)
+            end
+            if options.status ~= nil then
+                link.status = options.status
+            end
+            if options.rating ~= nil then
+                link.rating = tonumber(options.rating)
+            end
+            if options.cover_filename ~= nil then
+                link.cover_filename = options.cover_filename
+            end
+            self.settings:setLink(self.digest, link)
+        end
+        if link.cover_filename then
+            self:scheduleCoverDownload(link.edition_id, link.cover_filename)
+        end
+    end
+
+    self:notify(T(_("Linked to: %1"), link.title or tostring(link.edition_id)), 3)
+end
+
+function Skoob:showShelfSearchDialog(active_filter, return_fn)
+    local dialog
+    dialog = InputDialog:new({
+        title = _("Search in bookshelf"),
+        input = self.shelf_state.search_term or "",
+        input_hint = _("Title, author or publisher"),
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Search"),
+                    is_enter_default = true,
+                    callback = function()
+                        local term = trim(dialog:getInputText())
+                        UIManager:close(dialog)
+                        self:showBookshelf(active_filter, 1, term ~= "" and term or nil, return_fn)
+                    end,
+                },
+            },
+        },
+    })
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Skoob:linkedProgressForEdition(edition_id)
+    local links = self.settings:links()
+    local target = tonumber(edition_id)
+    for digest, link in pairs(links) do
+        if tonumber(link.edition_id) == target then
+            if digest == self.digest then
+                local cur = self:currentPercent()
+                if cur ~= nil then
+                    return cur
+                end
+            end
+            if link.last_progress_type == "pages" and link.pages and tonumber(link.pages) > 0 then
+                return math.max(0, math.min(1, (tonumber(link.last_progress_value) or 0) / tonumber(link.pages)))
+            elseif link.last_progress_type == "percentage" then
+                return math.max(0, math.min(1, (tonumber(link.last_progress_value) or 0) / 100))
+            end
+        end
+    end
+    return nil
+end
+
+function Skoob:showBookshelf(filter, page, search_term, return_fn)
+    if not self.settings:isConnected() then
+        self:openHub({ tab = "shelf", on_close = return_fn })
+        return
+    end
+    local shelf_filter = filter or self.shelf_state.filter or "reading"
+    local shelf_page = page or 1
+    if self.active_hub == nil then
+        self:openHub({ tab = "shelf", on_close = return_fn, enqueue_covers = false })
+    else
+        self.active_hub.page_stack = {}
+        self.active_hub.active_tab = "shelf"
+    end
+    self:loadBookshelfPage(shelf_filter, shelf_page, search_term, false)
+end
+
+function Skoob:showBookDetail(book, opts)
+    if book == nil or book.edition_id == nil then
+        return
+    end
+    local direct_from_reader = type(opts) == "table" and opts.direct_from_reader == true
+    local edition_id = tonumber(book.edition_id)
+    local cur_link = self:currentLink()
+    local is_linked = cur_link ~= nil and tonumber(cur_link.edition_id) == edition_id
+
+    local details = nil
+    local options = nil
+    local history_items = nil
+    if self:isOnline() then
+        details, options, history_items = Dialogs.withLoading(_("Loading book details…"), function()
+            local d = self.api:getBookDetails(edition_id)
+            local o = self.api:getBookOptions(edition_id)
+            local h = self.api:getBookHistory(edition_id, 1, 5)
+            local cover_url = (d and d.cover_filename) or book.cover_filename
+            if Covers.isAllowedUrl(cover_url) and self.covers:cachedPath(edition_id) == nil then
+                self.covers:download(edition_id, cover_url)
+            end
+            return d, o, (type(h) == "table" and h.items or {})
+        end)
+    end
+
+    local cover_path = self.covers:cachedPath(edition_id)
+    local cover_image = (cover_path == nil and is_linked) and self.covers:localCoverImage(self.ui) or nil
+
+    local progress_pct = nil
+    local progress_text = nil
+    if is_linked then
+        local cur_pct = self:currentPercent()
+        if cur_pct ~= nil then
+            progress_pct = cur_pct
+            progress_text = self:progressSummary(cur_link, cur_pct)
+        end
+    elseif type(history_items) == "table" and history_items[1] and type(history_items[1].history) == "table" then
+        local h = history_items[1].history
+        if tonumber(h.progress) ~= nil then
+            progress_pct = math.max(0, math.min(1, tonumber(h.progress) / 100))
+            progress_text = h.pages_count or (tostring(h.progress) .. "%")
+        end
+    end
+
+    local merged_status = (options and options.status) or book.status or (is_linked and cur_link.status)
+    local merged_rating = (options and options.rating) or (is_linked and cur_link.rating) or book.rating
+    local detail_data = {
+        book = book,
+        details = details,
+        options = options,
+        status = merged_status,
+        rating = merged_rating,
+        history = history_items,
+        cover_path = cover_path,
+        cover_image = cover_image,
+        progress_pct = progress_pct,
+        progress_text = progress_text,
+        is_linked = is_linked,
+        can_link = self.digest ~= nil and not is_linked,
+        expanded = false,
+        revealed_spoilers = {},
+    }
+
+    local function attachDetailCallbacks(hub)
+        hub.on_detail_status = function(target_book)
+            self:showStatusDialog({
+                edition_id = edition_id,
+                title = (details and details.title) or target_book.title,
+                status = detail_data.status,
+                is_linked = detail_data.is_linked,
+            }, function(result)
+                if result and result.ok and result.status then
+                    detail_data.status = result.status
+                    book.status = result.status
+                    for _i, item in ipairs(self.shelf_state.items or {}) do
+                        if tonumber(item.edition_id) == edition_id then
+                            item.status = result.status
+                        end
+                    end
+                end
+                hub:refresh()
+            end)
+        end
+        hub.on_detail_rate = function(target_book)
+            self:showRatingDialog(nil, {
+                edition_id = edition_id,
+                title = (details and details.title) or target_book.title,
+                rating = detail_data.rating,
+                is_linked = detail_data.is_linked,
+            }, function(result)
+                if result and result.ok and result.rating ~= nil then
+                    detail_data.rating = result.rating
+                    book.rating = result.rating
+                    for _i, item in ipairs(self.shelf_state.items or {}) do
+                        if tonumber(item.edition_id) == edition_id then
+                            item.rating = result.rating
+                        end
+                    end
+                end
+                hub:refresh()
+            end)
+        end
+        hub.on_detail_comment = function()
+            self:showCommentUpdateDialog(function()
+                if self.active_hub == hub then
+                    self:showBookDetail(book, opts)
+                end
+            end)
+        end
+        hub.on_detail_sync = function()
+            self:syncCurrentBook({ force = true })
+            local ob = self.settings:outbox()
+            hub:update({ outbox = ob, pending_count = #ob })
+        end
+        hub.on_detail_link = function(chosen)
+            self:linkBook(chosen)
+            local linked = self:currentLink()
+            detail_data.is_linked = true
+            detail_data.can_link = false
+            if linked then
+                detail_data.status = linked.status or detail_data.status
+                detail_data.rating = linked.rating or detail_data.rating
+                local cur_pct = self:currentPercent()
+                if cur_pct ~= nil then
+                    detail_data.progress_pct = cur_pct
+                    detail_data.progress_text = self:progressSummary(linked, cur_pct)
+                end
+            end
+            local ob = self.settings:outbox()
+            hub:update({ outbox = ob, pending_count = #ob })
+        end
+    end
+
+    local same_open_detail = self.active_hub and self.active_hub:currentPage()
+        and self.active_hub:currentPage().name == "book_detail"
+        and self.active_hub:currentPage().data
+        and self.active_hub:currentPage().data.book
+        and tonumber(self.active_hub:currentPage().data.book.edition_id) == edition_id
+
+    if same_open_detail then
+        attachDetailCallbacks(self.active_hub)
+        self.active_hub:currentPage().data = detail_data
+        self.active_hub:refresh()
+    elseif self.active_hub and not direct_from_reader then
+        attachDetailCallbacks(self.active_hub)
+        self.active_hub:pushPage("book_detail", detail_data)
+    else
+        local hub = self:openHub({
+            return_to_reader = direct_from_reader,
+            page_stack = { { name = "book_detail", data = detail_data } },
+            enqueue_covers = false,
+        })
+        attachDetailCallbacks(hub)
+    end
+end
+
+function Skoob:showStatusDialog(target, after_fn)
+    local link = self:currentLink()
+    local is_linked = target and target.is_linked or (target == nil and link ~= nil)
+    local edition_id = target and target.edition_id or (link and link.edition_id)
+    local title = target and target.title or (link and link.title) or ""
+    local current_status = target and target.status or (link and link.status)
+
+    if not self.settings:isConnected() or edition_id == nil then
+        self:notify(_("Link this book to a Skoob edition first."), 3)
+        if after_fn then after_fn() end
+        return
+    end
+
+    local picker = Dialogs.StatusPicker:new({
+        book_title = title,
+        current_status = current_status,
+        statuses = STATUSES,
+        on_select = function(item)
+            local saved = false
+            if is_linked and self.digest ~= nil then
+                local res = self.sync:setStatus(self.digest, item.key, {
+                    offline = not self:isOnline(),
+                })
+                if res.state == "sent" then
+                    saved = true
+                    self:notify(T(_("Status updated to: %1."), item.label), 3)
+                elseif res.state == "queued" then
+                    saved = true
+                    self:notify(T(_("Status '%1' saved offline."), item.label), 3)
+                else
+                    self:notify(_("Could not update status."), 3)
+                end
+            else
+                if not self:isOnline() then
+                    self:notify(_("Offline. Cannot update status."), 3)
+                else
+                    local data = self.api:setBookStatus(edition_id, item.key)
+                    if data ~= nil then
+                        saved = true
+                        self:notify(T(_("Status updated to: %1."), item.label), 3)
+                    else
+                        self:notify(_("Could not update status."), 3)
+                    end
+                end
+            end
+            if after_fn then after_fn(saved and { ok = true, status = item.key } or nil) end
+        end,
+        on_cancel = after_fn,
+    })
+    UIManager:show(picker)
+end
+
+function Skoob:showRatingDialog(custom_title, target, after_fn)
+    local link = self:currentLink()
+    local is_linked = target and target.is_linked or (target == nil and link ~= nil)
+    local edition_id = target and target.edition_id or (link and link.edition_id)
+    local title = target and target.title or (link and link.title) or ""
+    local current_rating = target and target.rating or (link and link.rating) or 0
+
+    if not self.settings:isConnected() or edition_id == nil then
+        self:notify(_("Link this book to a Skoob edition first."), 3)
+        if after_fn then after_fn() end
+        return
+    end
+
+    local picker = Dialogs.RatingPicker:new({
+        custom_title = custom_title,
+        book_title = title,
+        current_rating = current_rating,
+        on_select = function(stars)
+            local saved = false
+            if is_linked and self.digest ~= nil then
+                local res = self.sync:setRating(self.digest, stars, {
+                    offline = not self:isOnline(),
+                })
+                if res.state == "sent" then
+                    saved = true
+                    self:notify(T(_("Rating saved: %1 ★."), tostring(stars)), 3)
+                elseif res.state == "queued" then
+                    saved = true
+                    self:notify(T(_("Rating (%1 ★) saved offline."), tostring(stars)), 3)
+                else
+                    self:notify(_("Could not save rating."), 3)
+                end
+            else
+                if not self:isOnline() then
+                    self:notify(_("Offline. Cannot save rating."), 3)
+                else
+                    local data = self.api:setBookRating(edition_id, stars)
+                    if data ~= nil then
+                        saved = true
+                        self:notify(T(_("Rating saved: %1 ★."), tostring(stars)), 3)
+                    else
+                        self:notify(_("Could not save rating."), 3)
+                    end
+                end
+            end
+            if after_fn then after_fn(saved and { ok = true, rating = stars } or nil) end
+        end,
+        on_cancel = after_fn,
+    })
+    UIManager:show(picker)
+end
+
+function Skoob:showCommentUpdateDialog(after_fn)
+    local link = self:currentLink()
+    if not self.settings:isConnected() or link == nil then
+        self:notify(_("Link this book to a Skoob edition first."), 3)
+        if after_fn then after_fn() end
+        return
+    end
+
+    local dialog
+    dialog = InputDialog:new({
+        title = _("Reading update (comment)"),
+        input = "",
+        input_hint = _("Optional"),
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = _("Send w/ spoiler"),
+                    callback = function()
+                        local text = trim(dialog:getInputText())
+                        UIManager:close(dialog)
+                        self:syncCurrentBook({ force = true, text = text, is_spoiler = true })
+                        if after_fn then after_fn() end
+                    end,
+                },
+                {
+                    text = _("Send"),
+                    is_enter_default = true,
+                    callback = function()
+                        local text = trim(dialog:getInputText())
+                        UIManager:close(dialog)
+                        self:syncCurrentBook({ force = true, text = text, is_spoiler = false })
+                        if after_fn then after_fn() end
+                    end,
+                },
+            },
+        },
+    })
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Skoob:showSettingsDialog(after_fn)
+    local data = {}
+    local function refreshRows()
+        data.rows = self:buildSettingsRows(refreshRows)
+        if self.active_hub then
+            self.active_hub:refresh()
+        end
+    end
+    data.rows = self:buildSettingsRows(refreshRows)
+    data.on_change = refreshRows
+
+    if self.active_hub then
+        local top = self.active_hub:currentPage()
+        if top and top.name == "settings" then
+            top.data = data
+            self.active_hub:refresh()
+        else
+            self.active_hub:pushPage("settings", data)
+        end
+    else
+        self:openHub({
+            return_to_reader = true,
+            page_stack = { { name = "settings", data = data } },
+            enqueue_covers = false,
+            on_close = after_fn,
+        })
+    end
+end
+
+function Skoob:open()
+    return self:showPanel()
+end
+
+function Skoob:addToMainMenu(menu_items)
+    menu_items.skoob = {
+        text_func = function()
+            local pending = #self.settings:outbox()
+            if pending > 0 then
+                return T(_("Skoob (%1 pending)"), tostring(pending))
+            end
+            return _("Skoob")
+        end,
+        sorting_hint = "tools",
+        sub_item_table_func = function()
+            return self:buildMenuItems()
+        end,
+    }
+end
+
+function Skoob:buildMenuItems()
+    local items = {
+        {
+            text = _("Open Skoob Panel"),
+            callback = function()
+                self:showPanel()
+            end,
+        },
+    }
+
+    if not self.settings:isConnected() then
+        items[#items + 1] = {
+            text = _("Sign in to Skoob"),
+            callback = function()
+                self:showLoginDialog()
+            end,
+        }
+        items[#items + 1] = self:settingsMenuItem()
+        return items
+    end
+
+    items[#items + 1] = {
+        text = T(_("Account: %1"), self:userLabel()),
+        enabled = false,
+    }
+
+    if self:isReaderOpen() and self.digest ~= nil then
+        local link = self:currentLink()
+        if link ~= nil then
+            items[#items + 1] = {
+                text = T(_("Book: %1"), link.title or tostring(link.edition_id)),
+                enabled = false,
+            }
+            items[#items + 1] = {
+                text = _("Sync now"),
+                callback = function()
+                    self:syncCurrentBook({ force = true })
+                end,
+            }
+            items[#items + 1] = {
+                text = _("Post update with comment"),
+                callback = function()
+                    self:showCommentUpdateDialog()
+                end,
+            }
+            items[#items + 1] = {
+                text = T(_("Status: %1"), statusLabel(link.status)),
+                callback = function()
+                    self:showStatusDialog()
+                end,
+            }
+            items[#items + 1] = {
+                text = _("Rate book"),
+                callback = function()
+                    self:showRatingDialog()
+                end,
+            }
+            items[#items + 1] = {
+                text = _("Change linked edition"),
+                callback = function()
+                    self:showSearchDialog()
+                end,
+            }
+            items[#items + 1] = {
+                text = _("Unlink this book"),
+                callback = function()
+                    self.settings:setLink(self.digest, nil)
+                    self:notify(_("Book unlinked."), 2)
+                end,
+            }
+        else
+            items[#items + 1] = {
+                text = _("Link book to Skoob"),
+                callback = function()
+                    self:showSearchDialog()
+                end,
+            }
+        end
+    end
+
+    items[#items + 1] = {
+        text = _("Skoob Bookshelf"),
+        callback = function()
+            self:showBookshelf("reading", 1)
+        end,
+    }
+    items[#items + 1] = {
+        text = _("Profile & Reading Goal"),
+        callback = function()
+            self:showProfile()
+        end,
+    }
+
+    local pending = #self.settings:outbox()
+    items[#items + 1] = {
+        text = pending > 0 and T(_("Flush offline queue (%1)"), tostring(pending)) or _("Offline queue (empty)"),
+        enabled = pending > 0,
+        callback = function()
+            self:showFlushOutbox()
+        end,
+    }
+
+    items[#items + 1] = self:settingsMenuItem()
+
+    items[#items + 1] = {
+        text = _("Disconnect"),
+        callback = function()
+            UIManager:show(ConfirmBox:new({
+                text = _("Disconnect from Skoob and clear tokens, links, and offline queue?"),
+                ok_text = _("Disconnect"),
+                cancel_text = _("Cancel"),
+                ok_callback = function()
+                    self:cancelAllTasks()
+                    self.settings:disconnect()
+                    self:notify(_("Disconnected from Skoob."), 2)
+                end,
+            }))
+        end,
+    }
+
+    return items
+end
+
+function Skoob:settingsMenuItem()
+    local interval_items = {}
+    for _i, minutes in ipairs(SYNC_INTERVALS) do
+        interval_items[#interval_items + 1] = {
+            text = minutes == 0 and _("Disabled") or T(_("Every %1 min"), tostring(minutes)),
+            checked_func = function()
+                return self.settings:syncIntervalMinutes() == minutes
+            end,
+            callback = function()
+                self.settings:setSyncIntervalMinutes(minutes)
+                self:scheduleIntervalSync()
+            end,
+        }
+    end
+
+    return {
+        text = _("Settings"),
+        sub_item_table = {
+            {
+                text = _("Progress format"),
+                sub_item_table = {
+                    {
+                        text = _("Pages (fallback %)"),
+                        checked_func = function()
+                            return self.settings:progressMode() == "pages"
+                        end,
+                        callback = function()
+                            self.settings:setProgressMode("pages")
+                        end,
+                    },
+                    {
+                        text = _("Percentage (0–100%)"),
+                        checked_func = function()
+                            return self.settings:progressMode() == "percentage"
+                        end,
+                        callback = function()
+                            self.settings:setProgressMode("percentage")
+                        end,
+                    },
+                },
+            },
+            {
+                text = _("Default shelf view"),
+                sub_item_table = {
+                    {
+                        text = _("Grid"),
+                        checked_func = function()
+                            return self.settings:shelfView() == "grid"
+                        end,
+                        callback = function()
+                            self.settings:setShelfView("grid")
+                        end,
+                    },
+                    {
+                        text = _("List"),
+                        checked_func = function()
+                            return self.settings:shelfView() == "list"
+                        end,
+                        callback = function()
+                            self.settings:setShelfView("list")
+                        end,
+                    },
+                },
+            },
+            {
+                text = _("Auto-sync"),
+                checked_func = function()
+                    return self.settings:isEnabled("auto_sync", true)
+                end,
+                callback = function()
+                    self.settings:toggle("auto_sync", true)
+                    self:scheduleIntervalSync()
+                end,
+            },
+            {
+                text = _("Mark as 'Read' at end"),
+                checked_func = function()
+                    return self.settings:isEnabled("finish_at_end", true)
+                end,
+                callback = function()
+                    self.settings:toggle("finish_at_end", true)
+                end,
+            },
+            {
+                text = _("Sync interval"),
+                sub_item_table = interval_items,
+            },
+        },
+    }
+end
+
+return Skoob

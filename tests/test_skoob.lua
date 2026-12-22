@@ -1,0 +1,1557 @@
+package.path = "./skoob.koplugin/?.lua;" .. package.path
+
+local function makeJsonStub()
+    return {
+        decode = function(str)
+            if str == '{"alg":"HS256","typ":"JWT"}' then
+                return { alg = "HS256", typ = "JWT" }
+            elseif str == '{"alg":"none"}' then
+                return { alg = "none" }
+            elseif str == '{"exp":9999999999}' then
+                return { exp = 9999999999 }
+            elseif str == '{"exp":1000}' then
+                return { exp = 1000 }
+            elseif str == '{"token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjk5OTk5OTk5OTl9.sig","refresh_token":"ref","id":"42"}' then
+                return {
+                    token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjk5OTk5OTk5OTl9.sig",
+                    refresh_token = "ref",
+                    id = "42",
+                }
+            elseif str == '{"ok":true}' then
+                return { ok = true }
+            end
+            error("unexpected json: " .. tostring(str))
+        end,
+        encode = function(_tbl)
+            return "{}"
+        end,
+    }
+end
+
+package.preload["json"] = makeJsonStub
+package.preload["logger"] = function()
+    return { warn = function() end, info = function() end, dbg = function() end }
+end
+package.preload["datastorage"] = function()
+    return {
+        getSettingsDir = function() return "/tmp" end,
+        getDataDir = function() return "/tmp" end,
+    }
+end
+package.preload["luasettings"] = function()
+    return { open = function() return {} end }
+end
+package.preload["socket.http"] = function()
+    return { request = function() return 1, 200 end }
+end
+package.preload["socket.url"] = function()
+    return {
+        parse = function(u)
+            return { scheme = u:match("^(https?)://") }
+        end,
+        escape = function(s) return s end,
+    }
+end
+package.preload["ltn12"] = function()
+    return {
+        source = { string = function(s) return function() return s end end },
+    }
+end
+package.preload["socketutil"] = function()
+    return {
+        set_timeout = function() end,
+        reset_timeout = function() end,
+        table_sink = function(t)
+            return function(chunk)
+                if chunk then
+                    t[#t + 1] = chunk
+                end
+                return 1
+            end
+        end,
+    }
+end
+
+local Jwt = require("skoob_jwt")
+local Sync = require("skoob_sync")
+local Settings = require("skoob_settings")
+local Api = require("skoob_api")
+
+local function makeMemSettings()
+    local data = {}
+    local store = {
+        readSetting = function(_self, k) return data[k] end,
+        saveSetting = function(_self, k, v) data[k] = v end,
+        flush = function() end,
+    }
+    return Settings:new(store)
+end
+
+local function assert_eq(actual, expected, label)
+    if actual ~= expected then
+        error(string.format("FAIL %s: expected %s, got %s", label, tostring(expected), tostring(actual)))
+    end
+end
+
+local VALID_JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjk5OTk5OTk5OTl9.sig"
+local EXPIRING_JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjEwMDB9.sig"
+local NONE_JWT = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.sig"
+
+assert_eq(Jwt.isValid(VALID_JWT), true, "valid jwt")
+assert_eq(Jwt.isValid(NONE_JWT), false, "alg none rejected")
+assert_eq(Jwt.needsRefresh(VALID_JWT, 1000000), false, "far exp does not refresh")
+assert_eq(Jwt.needsRefresh(EXPIRING_JWT, 900), true, "inside 1h margin refreshes")
+
+local t, v = Sync.computeProgress("pages", 0.5, 300)
+assert_eq(t, "pages", "pages mode type")
+assert_eq(v, 150, "pages mode value")
+
+t, v = Sync.computeProgress("pages", 0.426, nil)
+assert_eq(t, "percentage", "pages fallback type")
+assert_eq(v, 43, "pages fallback value")
+
+t, v = Sync.computeProgress("percentage", 1.2, 300)
+assert_eq(t, "percentage", "percentage mode type")
+assert_eq(v, 100, "percentage clamp max")
+
+local settings = makeMemSettings()
+settings:setLink("abc", { edition_id = 10, title = "Dom Casmurro", pages = 200 })
+assert_eq(settings:shelfView(), "grid", "default shelf view is grid")
+settings:setShelfView("list")
+assert_eq(settings:shelfView(), "list", "shelf view persists list")
+settings:setShelfView("invalid")
+assert_eq(settings:shelfView(), "list", "invalid shelf view ignored")
+
+local calls = {}
+local fakeApi
+fakeApi = {
+    fail = true,
+    status = nil,
+    postHistory = function(_self, edition_id, ptype, pval, text, is_spoiler)
+        calls[#calls + 1] = { "history", edition_id, ptype, pval, text, is_spoiler }
+        if fakeApi.fail then
+            return nil, fakeApi.status, "err"
+        end
+        return { ok = true }, 200, nil
+    end,
+    setBookStatus = function(_self, edition_id, st)
+        calls[#calls + 1] = { "status", edition_id, st }
+        if fakeApi.fail then
+            return nil, fakeApi.status, "err"
+        end
+        return { ok = true }, 200, nil
+    end,
+}
+
+local sync = Sync:new(fakeApi, settings, function() return 1000 end)
+
+local r1 = sync:pushProgress("abc", 0.1, { offline = true })
+assert_eq(r1.state, "queued", "offline progress queued")
+local r2 = sync:pushProgress("abc", 0.25, { offline = true })
+assert_eq(r2.state, "queued", "second offline progress queued")
+assert_eq(#settings:outbox(), 1, "offline progress deduplicated")
+assert_eq(settings:outbox()[1].progress_value, 50, "latest offline progress kept")
+
+local r3 = sync:setStatus("abc", "reading", { offline = true })
+assert_eq(r3.state, "queued", "offline status queued")
+assert_eq(#settings:outbox(), 2, "status kept alongside progress")
+
+fakeApi.fail = false
+local flush = sync:flushOutbox()
+assert_eq(flush.sent, 2, "flush sent both")
+assert_eq(flush.remaining, 0, "flush cleared outbox")
+assert_eq(settings:getLink("abc").last_progress_value, 50, "link progress recorded")
+assert_eq(settings:getLink("abc").status, "reading", "link status recorded")
+
+local r4 = sync:pushProgress("abc", 0.25)
+assert_eq(r4.state, "unchanged", "unchanged progress skipped")
+
+local api_settings = makeMemSettings()
+api_settings:setTokens(EXPIRING_JWT, VALID_JWT, "42")
+local refreshed = false
+local api = Api:new(api_settings, function() error("should not clear auth") end, {
+    now = function() return 950 end,
+    http_request = function(req)
+        if req.url:find("refresh%-jwt") then
+            refreshed = true
+            req.sink('{"token":"' .. VALID_JWT .. '","refresh_token":"ref","id":"42"}')
+            return 1, 200
+        end
+        req.sink('{"ok":true}')
+        return 1, 200
+    end,
+})
+
+local data, code = api:getMe()
+assert_eq(refreshed, true, "api auto-refreshed expiring jwt")
+assert_eq(code, 200, "api getMe succeeded after refresh")
+assert_eq(data.ok, true, "api getMe returned decoded json")
+
+local comment_settings = makeMemSettings()
+comment_settings:setLink("b1", { edition_id = 99, title = "Livro", pages = 100 })
+local c_sync = Sync:new(fakeApi, comment_settings, function() return 1000 end)
+c_sync:pushProgress("b1", 0.1, { offline = true })
+c_sync:pushProgress("b1", 0.2, { offline = true, text = "Ótimo capítulo!" })
+c_sync:pushProgress("b1", 0.3, { offline = true })
+assert_eq(#comment_settings:outbox(), 2, "comment kept while older plain progress collapsed")
+assert_eq(comment_settings:outbox()[1].text, "Ótimo capítulo!", "commented entry preserved")
+assert_eq(comment_settings:outbox()[2].progress_value, 30, "latest plain progress kept")
+
+fakeApi.fail = true
+fakeApi.status = 400
+local drop_res = c_sync:flushOutbox()
+assert_eq(drop_res.dropped, 2, "permanent 400 dropped from outbox")
+assert_eq(drop_res.remaining, 0, "outbox cleared after permanent 400")
+
+local stop_settings = makeMemSettings()
+stop_settings:setLink("b2", { edition_id = 100, title = "Livro 2", pages = 100 })
+local s_sync = Sync:new(fakeApi, stop_settings, function() return 1000 end)
+s_sync:pushProgress("b2", 0.5, { offline = true })
+s_sync:setStatus("b2", "read", { offline = true })
+fakeApi.status = 401
+local stop_res = s_sync:flushOutbox()
+assert_eq(stop_res.auth_failed, true, "flush stops on 401")
+assert_eq(stop_res.remaining, 2, "flush preserves items on 401")
+
+local retry_settings = makeMemSettings()
+retry_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+local me_calls = 0
+local ref_calls = 0
+local api2 = Api:new(retry_settings, function() error("should not clear auth") end, {
+    now = function() return 1000 end,
+    http_request = function(req)
+        if req.url:find("refresh%-jwt") then
+            ref_calls = ref_calls + 1
+            req.sink('{"token":"' .. VALID_JWT .. '","refresh_token":"ref","id":"42"}')
+            return 1, 200
+        end
+        me_calls = me_calls + 1
+        if me_calls == 1 then
+            return 1, 401
+        end
+        req.sink('{"ok":true}')
+        return 1, 200
+    end,
+})
+local d2, c2 = api2:getMe()
+assert_eq(ref_calls, 1, "401 triggers single refresh")
+assert_eq(me_calls, 2, "401 retries request once")
+assert_eq(c2, 200, "retry succeeds")
+assert_eq(d2.ok, true, "retry returns body")
+
+local auth_cleared = false
+local fail_ref_settings = makeMemSettings()
+fail_ref_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+local api3 = Api:new(fail_ref_settings, function() auth_cleared = true end, {
+    now = function() return 1000 end,
+    http_request = function(req)
+        if req.url:find("refresh%-jwt") then
+            return 1, 401
+        end
+        return 1, 401
+    end,
+})
+local d3, c3 = api3:getMe()
+assert_eq(d3, nil, "failed refresh returns nil")
+assert_eq(c3, 401, "failed refresh returns 401")
+assert_eq(auth_cleared, true, "failed refresh invokes onAuthFailed")
+
+local bo_settings = makeMemSettings()
+bo_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+local net_calls = 0
+local api4 = Api:new(bo_settings, function() end, {
+    now = function() return 5000 end,
+    http_request = function()
+        net_calls = net_calls + 1
+        return nil, "timeout"
+    end,
+})
+local _, _, e1 = api4:getMe()
+assert_eq(e1, "timeout", "network timeout surfaced")
+assert_eq(bo_settings:isUnreachable(5050), true, "backoff armed for 120s")
+local _, _, e2 = api4:getMe()
+assert_eq(e2, "unreachable", "backoff skips subsequent call")
+assert_eq(net_calls, 1, "http not called during backoff")
+api4:clearBackoff()
+assert_eq(bo_settings:isUnreachable(5050), false, "clearBackoff resets unreachable")
+
+local seen_urls = {}
+local q_settings = makeMemSettings()
+q_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+local api5 = Api:new(q_settings, function() end, {
+    now = function() return 1000 end,
+    http_request = function(req)
+        seen_urls[#seen_urls + 1] = req.url
+        req.sink('{"ok":true}')
+        return 1, 200
+    end,
+})
+api5:getBookshelf("reading", 1, 30)
+assert_eq(seen_urls[1], "https://prd-api.skoob.com.br/api/v1/bookshelf?bookshelf_type=all&filter=reading&limit=30&page=1", "bookshelf sends bookshelf_type=all and filter=reading")
+api5:getBookshelf("all", 2, 6, "all", "Orwell", "title")
+assert_eq(seen_urls[2], "https://prd-api.skoob.com.br/api/v1/bookshelf?bookshelf_type=all&filter=all&limit=6&page=2&search_term=Orwell&search_type=title", "bookshelf sends search_term and search_type")
+api5:getBookOptions(123)
+assert_eq(seen_urls[3], "https://prd-api.skoob.com.br/api/v1/book/123/options", "getBookOptions endpoint")
+
+local pt_settings = makeMemSettings()
+pt_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+local api6 = Api:new(pt_settings, function() end, {
+    now = function() return 1000 end,
+    http_request = function(req)
+        if req.url:find("bookshelf/add") then
+            req.sink("Book added to your bookshelf successfully")
+            return 1, 200
+        elseif req.url:find("book/history") then
+            req.sink("History saved")
+            return 1, 200
+        end
+        return nil, "unexpected"
+    end,
+})
+local ds, cs, es = api6:setBookStatus(11756282, "reading")
+assert_eq(cs, 200, "setBookStatus plain text HTTP 200")
+assert_eq(es, nil, "setBookStatus plain text no error")
+assert_eq(ds.message, "Book added to your bookshelf successfully", "setBookStatus plain text message")
+
+local dh, ch, eh = api6:postHistory(11756282, "percentage", 30)
+assert_eq(ch, 200, "postHistory plain text HTTP 200")
+assert_eq(eh, nil, "postHistory plain text no error")
+assert_eq(dh.message, "History saved", "postHistory plain text message")
+
+local registered_menu = nil
+local registered_actions = {}
+local shown_widgets = {}
+local color_mode = false
+local night_mode = false
+local function makeBoxStub(name)
+    local cls = {}
+    cls.__index = cls
+    function cls:new(o)
+        o = o or {}
+        o._kind = name
+        o.getSize = o.getSize or function(s)
+            if name == "VerticalGroup" or name == "HorizontalGroup" then
+                s._cached_count = #s
+            end
+            return { w = 100, h = 40 }
+        end
+        setmetatable(o, self)
+        if type(o.init) == "function" then
+            o:init()
+        end
+        return o
+    end
+    function cls:extend(o)
+        o = o or {}
+        o.__index = o
+        return setmetatable(o, self)
+    end
+    return cls
+end
+
+G_reader_settings = {
+    isTrue = function(_self, k) return k == "night_mode" and night_mode end,
+    readSetting = function(_self, k) return k == "language" and "pt_BR" or nil end,
+}
+
+package.preload["libs/libkoreader-lfs"] = function()
+    return {
+        attributes = function() return nil end,
+        mkdir = function() return true end,
+    }
+end
+package.preload["ffi/blitbuffer"] = function()
+    return {
+        COLOR_BLACK = "#000000",
+        COLOR_WHITE = "#FFFFFF",
+        COLOR_GRAY = "#888888",
+        COLOR_DARK_GRAY = "#555555",
+        COLOR_LIGHT_GRAY = "#DDDDDD",
+        COLOR_GRAY_2 = "#222222",
+        COLOR_GRAY_4 = "#444444",
+        COLOR_GRAY_E = "#EEEEEE",
+        colorFromString = function(s) return s end,
+    }
+end
+local screen_w, screen_h = 1072, 1448
+local hw_invert_mode = false
+package.preload["device"] = function()
+    return {
+        screen = {
+            getWidth = function() return screen_w end,
+            getHeight = function() return screen_h end,
+            scaleBySize = function(_self, v) return v end,
+            isColorScreen = function() return color_mode end,
+            canHWInvert = function() return hw_invert_mode end,
+        },
+        hasKeys = function() return false end,
+        input = { group = { Back = "Back" } },
+    }
+end
+package.preload["ui/size"] = function()
+    return {
+        padding = { large = 12, default = 8 },
+        margin = { default = 6 },
+        radius = { window = 10, button = 6 },
+        border = { thin = 1, window = 2 },
+    }
+end
+package.preload["ui/font"] = function()
+    return { getFace = function(_self, name, size) return { name = name, size = size } end }
+end
+package.preload["ui/geometry"] = function()
+    return {
+        new = function(_self, o)
+            o = o or {}
+            o.intersectWith = function() return false end
+            o.notIntersectWith = function() return true end
+            return o
+        end,
+    }
+end
+package.preload["ui/gesturerange"] = function() return makeBoxStub("GestureRange") end
+package.preload["ui/widget/buttontable"] = function() return makeBoxStub("ButtonTable") end
+package.preload["ui/widget/container/centercontainer"] = function() return makeBoxStub("CenterContainer") end
+package.preload["ui/widget/container/framecontainer"] = function() return makeBoxStub("FrameContainer") end
+package.preload["ui/widget/container/inputcontainer"] = function() return makeBoxStub("InputContainer") end
+package.preload["ui/widget/horizontalgroup"] = function() return makeBoxStub("HorizontalGroup") end
+package.preload["ui/widget/horizontalspan"] = function() return makeBoxStub("HorizontalSpan") end
+package.preload["ui/widget/imagewidget"] = function() return makeBoxStub("ImageWidget") end
+package.preload["ui/widget/linewidget"] = function() return makeBoxStub("LineWidget") end
+package.preload["ui/widget/progresswidget"] = function() return makeBoxStub("ProgressWidget") end
+package.preload["ui/widget/textboxwidget"] = function() return makeBoxStub("TextBoxWidget") end
+package.preload["ui/widget/textwidget"] = function() return makeBoxStub("TextWidget") end
+package.preload["ui/widget/verticalgroup"] = function() return makeBoxStub("VerticalGroup") end
+package.preload["ui/widget/verticalspan"] = function() return makeBoxStub("VerticalSpan") end
+package.preload["ui/widget/buttondialog"] = function() return makeBoxStub("ButtonDialog") end
+package.preload["ui/widget/confirmbox"] = function() return makeBoxStub("ConfirmBox") end
+package.preload["ui/widget/infomessage"] = function() return makeBoxStub("InfoMessage") end
+package.preload["ui/widget/inputdialog"] = function()
+    local cls = makeBoxStub("InputDialog")
+    cls.onShowKeyboard = function() end
+    return cls
+end
+package.preload["ui/widget/menu"] = function() return makeBoxStub("Menu") end
+package.preload["ui/widget/multiinputdialog"] = function() return makeBoxStub("MultiInputDialog") end
+package.preload["ui/network/manager"] = function() return { isConnected = function() return true end } end
+local closed_widgets = {}
+local dirty_calls = {}
+local scheduled_tasks = {}
+local unscheduled_tasks = {}
+package.preload["ui/uimanager"] = function()
+    return {
+        show = function(_self, w) shown_widgets[#shown_widgets + 1] = w end,
+        close = function(_self, w) closed_widgets[#closed_widgets + 1] = w end,
+        scheduleIn = function(_self, _delay, fn) scheduled_tasks[#scheduled_tasks + 1] = fn end,
+        unschedule = function(_self, fn) unscheduled_tasks[#unscheduled_tasks + 1] = fn end,
+        setDirty = function(_self, w, mode, region) dirty_calls[#dirty_calls + 1] = { widget = w, mode = mode, region = region } end,
+        forceRePaint = function() end,
+    }
+end
+package.preload["dispatcher"] = function() return { registerAction = function(_, name, def) registered_actions[name] = def end } end
+package.preload["gettext"] = function() return function(s) return s end end
+package.preload["ffi/util"] = function() return { template = function(s, ...) return s end } end
+package.preload["ui/rendertext"] = function()
+    local function charCount(s)
+        local n = 0
+        for _ in tostring(s or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+            n = n + 1
+        end
+        return n
+    end
+    return {
+        sizeUtf8Text = function(_self, _x, max_w, face, text)
+            local cw = math.floor((face and face.size or 16) * 0.55)
+            local w = charCount(text) * cw
+            if max_w and max_w > 0 and w > max_w then
+                w = max_w
+            end
+            return { x = w, y = face and face.size or 16 }
+        end,
+        renderUtf8Text = function(_self, bb, x, y, face, text, _kerning, _bold, fgcolor)
+            if bb and bb._ops then
+                bb._ops[#bb._ops + 1] = { op = "text", x = x, y = y, text = text, color = fgcolor, face = face }
+            end
+            local cw = math.floor((face and face.size or 16) * 0.55)
+            return charCount(text) * cw
+        end,
+    }
+end
+package.preload["ui/widget/container/widgetcontainer"] = function() return makeBoxStub("WidgetContainer") end
+
+local I18n = require("skoob_i18n")
+I18n.setLanguage("pt_BR")
+assert_eq(I18n._("Bookshelf"), "Estante", "pt_BR translation loaded")
+assert_eq(I18n.T(I18n._("%1 / %2"), "2", "5"), "2 / 5", "template substitutes placeholders")
+I18n.setLanguage("en_US")
+assert_eq(I18n._("Bookshelf"), "Bookshelf", "en_US uses English source string")
+I18n.setLanguage("pt_BR")
+
+local Theme = require("skoob_theme")
+color_mode = false
+night_mode = false
+assert_eq(Theme.palette().is_color, false, "theme defaults to e-ink grayscale")
+assert_eq(Theme.palette().is_night, false, "day mode default")
+assert_eq(Theme.palette().accent, "#000000", "e-ink accent is black")
+
+night_mode = true
+assert_eq(Theme.palette().is_night, true, "e-ink night mode detected")
+assert_eq(Theme.palette().surface, "#000000", "e-ink night surface is black")
+assert_eq(Theme.palette().accent, "#FFFFFF", "e-ink night accent is white")
+
+color_mode = true
+night_mode = false
+assert_eq(Theme.palette().is_color, true, "theme adapts to color screen")
+assert_eq(Theme.palette().accent, "#1D9BF0", "color accent is skoob blue")
+assert_eq(Theme.statusStyle("read").border, "#19A962", "color status style read is green")
+
+night_mode = true
+assert_eq(Theme.palette().surface, "#15202B", "color night surface is dim slate")
+assert_eq(Theme.palette().bg, "#15202B", "color night bg is dim slate")
+color_mode = false
+night_mode = false
+
+local ep = Theme.palette()
+assert_eq(ep.bg, "#FFFFFF", "e-ink day bg is pure white")
+assert_eq(ep.ink, "#000000", "e-ink day ink is pure black")
+assert_eq(ep.button_bg, "#000000", "e-ink day button_bg is black")
+assert_eq(ep.button_text, "#FFFFFF", "e-ink day button_text is white")
+
+night_mode = true
+local enp = Theme.palette()
+assert_eq(enp.bg, "#000000", "e-ink night bg is black")
+assert_eq(enp.ink, "#FFFFFF", "e-ink night ink is white")
+assert_eq(enp.button_bg, "#FFFFFF", "e-ink night button_bg is white")
+assert_eq(enp.button_text, "#000000", "e-ink night button_text is black")
+night_mode = false
+
+color_mode = true
+package.loaded["common/ui/accent"] = {
+    isEnabled = function() return true end,
+    color = function() return "#FF5500" end,
+    foreground = function() return "#FFFFFF" end,
+}
+local zap = Theme.palette()
+assert_eq(zap.button_bg, "#FF5500", "zenos accent overrides button_bg")
+assert_eq(zap.button_text, "#FFFFFF", "zenos accent overrides button_text")
+
+package.loaded["common/ui/accent"] = {
+    isEnabled = function() error("boom") end,
+    color = function() error("boom") end,
+}
+local zfb = Theme.palette()
+assert_eq(zfb.button_bg, "#1D9BF0", "broken zenos accent falls back cleanly")
+package.loaded["common/ui/accent"] = nil
+color_mode = false
+
+local tm = Theme.metrics()
+assert_eq(tm.titlebar_h > 0, true, "metrics titlebar_h positive")
+assert_eq(tm.toolbar_h > 0, true, "metrics toolbar_h positive")
+assert_eq(tm.nav_h > 0, true, "metrics nav_h positive")
+assert_eq(tm.touch_min > 0, true, "metrics touch_min positive")
+for _i, role in ipairs({ "title", "heading", "body", "small", "tiny", "nav" }) do
+    assert_eq(type(Theme.face(role)), "table", "Theme.face returns face for " .. role)
+end
+
+local expected_svgs = {
+    "shelf", "search", "profile", "queue", "grid", "list", "sort", "sync",
+    "comment", "status", "star", "back", "close", "more", "settings",
+    "check", "clock", "detail", "link", "chevron_down",
+}
+for _i, name in ipairs(expected_svgs) do
+    local f = io.open("skoob.koplugin/icons/" .. name .. ".svg", "r")
+    assert_eq(f ~= nil, true, "svg icon exists: " .. name)
+    local svg_body = f:read("*a")
+    f:close()
+    assert_eq(svg_body:find("<svg") ~= nil, true, "svg icon valid tag: " .. name)
+end
+
+local Covers = require("skoob_covers")
+assert_eq(Covers.isAllowedUrl("https://skoob.s3.amazonaws.com/a.jpg"), true, "https cover allowed")
+assert_eq(Covers.isAllowedUrl("file:///etc/passwd"), false, "non-http cover rejected")
+assert_eq(Covers.sanitizeId("11756282/../x"), "11756282x", "sanitizeId strips path traversal")
+local covers = Covers:new("/tmp/test_skoob_covers")
+assert_eq(covers:avatarPath("42/../x"), "/tmp/test_skoob_covers/avatar_42x.jpg", "avatarPath sanitizes id")
+
+local sample_books = {
+    { edition_id = 1, title = "1984", author = "George Orwell", status = "reading", pages = 336 },
+    { edition_id = 2, title = "Duna", author = "Frank Herbert", status = "want_to_read", pages = 680 },
+}
+
+local function makeFakeBB(opts)
+    opts = opts or {}
+    local bb = {
+        _ops = {},
+        paintRect = function(self, x, y, w, h, c)
+            self._ops[#self._ops + 1] = { op = "rect", x = x, y = y, w = w, h = h, color = c }
+        end,
+        paintRectRGB32 = function(self, x, y, w, h, c)
+            self._ops[#self._ops + 1] = { op = "rect", x = x, y = y, w = w, h = h, color = c }
+        end,
+        paintRoundedRect = function(self, x, y, w, h, c, r)
+            if opts.fail_rounded then
+                error("paintRoundedRect unsupported")
+            end
+            self._ops[#self._ops + 1] = { op = "rrect", x = x, y = y, w = w, h = h, color = c, r = r }
+        end,
+        paintRoundedRectRGB32 = function(self, x, y, w, h, c, r)
+            if opts.fail_rounded then
+                error("paintRoundedRectRGB32 unsupported")
+            end
+            self._ops[#self._ops + 1] = { op = "rrect", x = x, y = y, w = w, h = h, color = c, r = r }
+        end,
+        paintBorder = function(self, x, y, w, h, s, c, r)
+            self._ops[#self._ops + 1] = { op = "border", x = x, y = y, w = w, h = h, s = s, color = c, r = r }
+        end,
+        paintBorderRGB32 = function(self, x, y, w, h, s, c, r)
+            self._ops[#self._ops + 1] = { op = "border", x = x, y = y, w = w, h = h, s = s, color = c, r = r }
+        end,
+    }
+    return bb
+end
+
+local Dialogs = require("skoob_dialogs")
+assert_eq(type(Dialogs.withLoading), "function", "Dialogs.withLoading exported")
+local prev_w, prev_h = screen_w, screen_h
+screen_w, screen_h = 600, 800
+
+local picked_status = nil
+local canceled_status = false
+local status_dlg = Dialogs.StatusPicker:new({
+    book_title = "1984",
+    current_status = "reading",
+    statuses = { { key = "reading", label = "Lendo" }, { key = "read", label = "Lido" } },
+    on_select = function(item) picked_status = item.key end,
+    on_cancel = function() canceled_status = true end,
+})
+status_dlg:paintTo(makeFakeBB(), 0, 0)
+assert_eq(#status_dlg.hitboxes, 3, "status picker has close + 2 status rows")
+status_dlg:onTapSheet(nil, { pos = { x = status_dlg.hitboxes[3].x + 5, y = status_dlg.hitboxes[3].y + 5 } })
+assert_eq(picked_status, "read", "status picker tap triggers on_select")
+status_dlg:onTapSheet(nil, { pos = { x = 2, y = 2 } })
+assert_eq(canceled_status, true, "status picker outside tap triggers on_cancel")
+
+local picked_rating = nil
+local rating_dlg = Dialogs.RatingPicker:new({
+    book_title = "1984",
+    current_rating = 4,
+    on_select = function(stars) picked_rating = stars end,
+})
+rating_dlg:paintTo(makeFakeBB(), 0, 0)
+assert_eq(#rating_dlg.hitboxes, 7, "rating picker has close + 5 stars + later")
+local star5 = nil
+for _i, hb in ipairs(rating_dlg.hitboxes) do
+    if hb.id == "rate:5" then star5 = hb end
+end
+assert_eq(star5 ~= nil, true, "rating picker exposes rate:5 hitbox")
+rating_dlg:onTapSheet(nil, { pos = { x = star5.x + 2, y = star5.y + 2 } })
+assert_eq(picked_rating, 5, "rating picker tap returns 5 stars")
+
+local ctx_action = nil
+local ctx_dlg = Dialogs.BookContextSheet:new({
+    book = sample_books[1],
+    status_label = "Lendo",
+    actions = {
+        { id = "details", label = "Detalhes", icon = "detail", callback = function() ctx_action = "details" end },
+        { id = "status", label = "Status", icon = "status", callback = function() ctx_action = "status" end },
+    },
+})
+ctx_dlg:paintTo(makeFakeBB(), 0, 0)
+assert_eq(#ctx_dlg.hitboxes >= 3, true, "context sheet has close + action rows")
+ctx_dlg:onTapSheet(nil, { pos = { x = ctx_dlg.hitboxes[2].x + 5, y = ctx_dlg.hitboxes[2].y + 5 } })
+assert_eq(ctx_action, "details", "context sheet action callback runs")
+
+local picked_filter = nil
+local filter_dlg = Dialogs.ShelfFilterSheet:new({
+    filters = { { key = "reading", label = "Lendo" }, { key = "all", label = "Todos" } },
+    active_filter = "reading",
+    on_select = function(k) picked_filter = k end,
+})
+filter_dlg:paintTo(makeFakeBB(), 0, 0)
+assert_eq(#filter_dlg.hitboxes, 3, "filter sheet has close + 2 filters")
+filter_dlg:onTapSheet(nil, { pos = { x = filter_dlg.hitboxes[3].x + 5, y = filter_dlg.hitboxes[3].y + 5 } })
+assert_eq(picked_filter, "all", "filter sheet triggers on_select")
+
+local picked_sort = nil
+local sort_dlg = Dialogs.SortSheet:new({
+    options = { { key = "title", label = "Título" }, { key = "rating", label = "Nota" } },
+    active_sort = "title",
+    on_select = function(k) picked_sort = k end,
+})
+sort_dlg:paintTo(makeFakeBB(), 0, 0)
+assert_eq(#sort_dlg.hitboxes, 3, "sort sheet has close + 2 options")
+sort_dlg:onTapSheet(nil, { pos = { x = sort_dlg.hitboxes[3].x + 5, y = sort_dlg.hitboxes[3].y + 5 } })
+assert_eq(picked_sort, "rating", "sort sheet triggers on_select")
+
+local act_fired = nil
+local actions_dlg = Dialogs.ActionsSheet:new({
+    title = "Skoob",
+    actions = { { id = "settings", label = "Configurações", icon = "settings", callback = function() act_fired = "settings" end } },
+})
+actions_dlg:paintTo(makeFakeBB(), 0, 0)
+assert_eq(#actions_dlg.hitboxes, 2, "actions sheet has close + 1 action")
+actions_dlg:onTapSheet(nil, { pos = { x = actions_dlg.hitboxes[2].x + 5, y = actions_dlg.hitboxes[2].y + 5 } })
+assert_eq(act_fired, "settings", "actions sheet triggers callback")
+
+screen_w, screen_h = prev_w, prev_h
+
+local smart_day = "2026-12-21"
+local smart_log = {}
+local smart_put_fail = false
+local smart_api = {
+    postHistory = function(_self, ed, ptype, pval, text)
+        smart_log[#smart_log + 1] = { "POST", ed, ptype, pval, text }
+        return { message = "History saved" }, 200, nil
+    end,
+    getBookHistory = function()
+        return { items = { { id = "h123" } } }, 200, nil
+    end,
+    updateHistory = function(_self, hid, ed, ptype, pval)
+        smart_log[#smart_log + 1] = { "PUT", hid, ed, ptype, pval }
+        if smart_put_fail then
+            return nil, 404, "not found"
+        end
+        return { message = "History updated" }, 200, nil
+    end,
+    setBookRating = function(_self, ed, r)
+        smart_log[#smart_log + 1] = { "RATING", ed, r }
+        return { message = "ok" }, 200, nil
+    end,
+}
+local smart_settings = makeMemSettings()
+smart_settings:setLink("s1", { edition_id = 11756282, title = "1984", pages = 336 })
+local smart_sync = Sync:new(smart_api, smart_settings, function() return 1000 end, function() return smart_day end)
+
+local sr1 = smart_sync:pushProgress("s1", 0.30, { force = true })
+assert_eq(sr1.state, "sent", "first smart sync sent")
+assert_eq(sr1.updated, false, "first smart sync uses POST")
+assert_eq(smart_log[1][1], "POST", "first smart call is POST")
+assert_eq(smart_settings:getLink("s1").history_entry.id, "h123", "history id saved for today")
+
+local sr2 = smart_sync:pushProgress("s1", 0.35, { force = true })
+assert_eq(sr2.updated, true, "same-day plain sync uses PUT")
+assert_eq(smart_log[2][1], "PUT", "second smart call is PUT")
+assert_eq(smart_log[2][2], "h123", "PUT targets saved history id")
+
+local sr3 = smart_sync:pushProgress("s1", 0.40, { text = "Capítulo incrível!" })
+assert_eq(sr3.updated, false, "comment sync always uses POST")
+assert_eq(smart_log[3][1], "POST", "comment call is POST")
+assert_eq(smart_settings:getLink("s1").history_entry.id, "h123", "comment keeps plain history id")
+
+smart_put_fail = true
+local sr4 = smart_sync:pushProgress("s1", 0.45, { force = true })
+assert_eq(sr4.updated, false, "PUT 404 falls back to POST")
+assert_eq(smart_log[4][1], "PUT", "attempted PUT first")
+assert_eq(smart_log[5][1], "POST", "fell back to POST")
+smart_put_fail = false
+
+smart_day = "2026-12-22"
+local sr5 = smart_sync:pushProgress("s1", 0.50, { force = true })
+assert_eq(sr5.updated, false, "next day creates new POST entry")
+assert_eq(smart_log[6][1], "POST", "next day call is POST")
+
+local rr = smart_sync:setRating("s1", 5)
+assert_eq(rr.state, "sent", "rating sent")
+assert_eq(smart_settings:getLink("s1").rating, 5, "rating stored on link")
+
+local api_extra_urls = {}
+local ex_settings = makeMemSettings()
+ex_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+local api_ex = Api:new(ex_settings, function() end, {
+    now = function() return 1000 end,
+    http_request = function(req)
+        api_extra_urls[#api_extra_urls + 1] = req.method .. " " .. req.url
+        if req.url:find("history/h1") or req.url:find("rating") then
+            req.sink("Updated")
+        else
+            req.sink('{"ok":true}')
+        end
+        return 1, 200
+    end,
+})
+api_ex:updateHistory("h1", 11756282, "pages", 120)
+api_ex:getStatistics(2026)
+api_ex:getReadingGoal(2026)
+api_ex:setBookRating(11756282, 4)
+assert_eq(api_extra_urls[1], "PUT https://prd-api.skoob.com.br/api/v1/book/history/h1", "updateHistory URL")
+assert_eq(api_extra_urls[2], "GET https://prd-api.skoob.com.br/api/v1/user/statistics?year=2026", "getStatistics URL")
+assert_eq(api_extra_urls[3], "GET https://prd-api.skoob.com.br/api/v1/bookshelf?bookshelf_type=all&filter=reading_goal&limit=1&page=1&year=2026", "getReadingGoal URL")
+assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756282/rating", "setBookRating URL")
+
+local meta = dofile("skoob.koplugin/_meta.lua")
+assert_eq(meta.name, nil, "_meta omits deprecated name field")
+assert_eq(meta.version, "2.0.0", "_meta version")
+
+local Skoob = require("main")
+local ui_store_data = {}
+local orig_open = require("luasettings").open
+package.loaded["luasettings"].open = function()
+    return {
+        readSetting = function(_, k) return ui_store_data[k] end,
+        saveSetting = function(_, k, v) ui_store_data[k] = v end,
+        flush = function() end,
+    }
+end
+local plugin = Skoob:new({
+    ui = {
+        menu = { registerToMainMenu = function(_, p) registered_menu = p end },
+        doc_settings = { readSetting = function(_, k) return k == "partial_md5_checksum" and "md5abc" or nil end },
+        document = {},
+        rolling = { getLastPercent = function() return 0.5 end },
+    },
+})
+package.loaded["luasettings"].open = orig_open
+
+assert_eq(registered_menu, plugin, "main registers menu")
+assert_eq(registered_actions["skoob_open_panel"] ~= nil, true, "dispatcher open_panel registered")
+assert_eq(registered_actions["skoob_open_shelf"] ~= nil, true, "dispatcher open_shelf registered")
+assert_eq(registered_actions["skoob_open_profile"] ~= nil, true, "dispatcher open_profile registered")
+assert_eq(registered_actions["skoob_sync_now"] ~= nil, true, "dispatcher sync_now registered")
+assert_eq(registered_actions["skoob_link_book"] ~= nil, true, "dispatcher link_book registered")
+assert_eq(registered_actions["skoob_set_status"] ~= nil, true, "dispatcher set_status registered")
+shown_widgets = {}
+plugin:onReaderReady()
+assert_eq(plugin.digest, "md5abc", "onReaderReady reads partial_md5_checksum")
+plugin:showPanel()
+assert_eq(#shown_widgets, 1, "showPanel inside reader displays SkoobPopup")
+assert_eq(type(shown_widgets[1].onTapPopup), "function", "showPanel inside reader opens SkoobPopup")
+
+plugin.digest = nil
+plugin.ui.document = nil
+shown_widgets = {}
+plugin:showPanel()
+assert_eq(#shown_widgets, 1, "showPanel outside reader displays SkoobHub")
+assert_eq(type(shown_widgets[1].onTapHub), "function", "showPanel outside reader opens SkoobHub")
+assert_eq(shown_widgets[1].active_tab, "shelf", "showPanel outside reader defaults to shelf tab")
+
+local orig_online = package.loaded["ui/network/manager"].isConnected
+package.loaded["ui/network/manager"].isConnected = function() return false end
+plugin.settings:setTokens(VALID_JWT, VALID_JWT, "42")
+plugin.active_hub = nil
+shown_widgets = {}
+plugin:showBookshelf("reading", 1, nil)
+assert_eq(#shown_widgets >= 1 and type(plugin.active_hub) == "table", true, "offline showBookshelf still opens Hub")
+assert_eq(plugin.active_hub.shelf.offline, true, "offline showBookshelf marks shelf offline")
+
+shown_widgets = {}
+plugin:showProfile(false)
+assert_eq(plugin.active_hub.active_tab, "profile", "offline showProfile switches Hub to profile tab")
+
+shown_widgets = {}
+plugin:showSearchDialog()
+assert_eq(#shown_widgets >= 1, true, "showSearchDialog works even with digest == nil")
+package.loaded["ui/network/manager"].isConnected = orig_online
+
+local old_hub = plugin:openHub({ tab = "shelf" })
+local new_hub = plugin:openHub({ tab = "profile" })
+old_hub:onCloseWidget()
+assert_eq(plugin.active_hub, new_hub, "stale Hub onCloseWidget does not clear active_hub")
+
+plugin.ui.document = {}
+plugin.digest = "md5abc"
+plugin.settings:setTokens(VALID_JWT, VALID_JWT, "42")
+plugin:handleAuthExpired()
+assert_eq(plugin.settings:accessToken(), nil, "handleAuthExpired clears access_token")
+assert_eq(plugin.settings:refreshToken(), nil, "handleAuthExpired clears refresh_token")
+plugin:onCloseDocument()
+assert_eq(plugin.digest, nil, "onCloseDocument clears digest")
+
+local pt_catalog = dofile("skoob.koplugin/l10n/pt_BR.lua")
+local lua_files = {
+    "main.lua", "_meta.lua", "skoob_theme.lua", "skoob_canvas.lua",
+    "skoob_scroll.lua", "skoob_dialogs.lua", "skoob_popup.lua",
+    "skoob_hub_pages.lua", "skoob_hub.lua",
+}
+local missing_i18n = {}
+for _i, fname in ipairs(lua_files) do
+    local f = io.open("skoob.koplugin/" .. fname, "r")
+    if f then
+        local src = f:read("*a")
+        f:close()
+        for key in src:gmatch('_%("([^"]+)"%)') do
+            if pt_catalog[key] == nil then
+                missing_i18n[#missing_i18n + 1] = fname .. ": " .. key
+            end
+        end
+        for key in src:gmatch("_%(%'([^']+)%'%)") do
+            if pt_catalog[key] == nil then
+                missing_i18n[#missing_i18n + 1] = fname .. ": " .. key
+            end
+        end
+    end
+end
+assert_eq(#missing_i18n, 0, "all pt_BR keys translated (missing: " .. table.concat(missing_i18n, "; ") .. ")")
+
+local menu_items = {}
+plugin:addToMainMenu(menu_items)
+assert_eq(type(menu_items.skoob), "table", "menu item added")
+assert_eq(type(menu_items.skoob.sub_item_table_func), "function", "menu item keeps submenu func for ZenOS compatibility")
+local sub_items = menu_items.skoob.sub_item_table_func()
+assert_eq(type(sub_items), "table", "sub_item_table_func returns a table (prevents ZenOS plugin_scan.lua:320 crash)")
+assert_eq(#sub_items > 0, true, "sub_item_table_func returns non-empty menu items")
+assert_eq(type(plugin.open), "function", "plugin exposes open() for ZenOS 1-tap launcher re-scan")
+do
+    local orig_show_panel = plugin.showPanel
+    local opened = false
+    plugin.showPanel = function() opened = true end
+    plugin:open()
+    plugin.showPanel = orig_show_panel
+    assert_eq(opened, true, "plugin:open() delegates to showPanel()")
+end
+
+local Canvas = require("skoob_canvas")
+local Scroll = require("skoob_scroll")
+
+local truncated_utf8 = ("Ação"):sub(1, 2)
+assert_eq(Canvas.fixUtf8(truncated_utf8, ""), "A", "fixUtf8 strips incomplete UTF-8 lead byte")
+assert_eq(Canvas.fixUtf8("Café com leite", ""), "Café com leite", "fixUtf8 keeps valid UTF-8")
+local ell = Canvas.ellipsize("Ação extraordinária de leitura", 90, Theme.face("body"))
+assert_eq(ell:sub(-3), "…", "ellipsize appends UTF-8 ellipsis")
+assert_eq(Canvas.fixUtf8(ell, "ERR"), ell, "ellipsize produces valid UTF-8")
+local wrapped = Canvas.wrapLines("Primeira palavra segunda terceira quarta quinta sexta", 140, Theme.face("body"), 2)
+assert_eq(#wrapped, 2, "wrapLines respects max_lines")
+
+local fail_bb = makeFakeBB({ fail_rounded = true })
+Canvas.roundedRect(fail_bb, 10, 10, 100, 40, "#000000", 8)
+assert_eq(fail_bb._ops[1].op, "rect", "roundedRect falls back to rect when unsupported")
+
+local orig_img_new = package.loaded["ui/widget/imagewidget"].new
+package.loaded["ui/widget/imagewidget"].new = function() error("bad image") end
+Canvas.clearCache()
+local err_bb = makeFakeBB()
+assert_eq(Canvas.icon(err_bb, "shelf", 0, 0, 24, { pal = Theme.palette() }), false, "icon returns false on ImageWidget error")
+Canvas.cover(err_bb, "/tmp/bad.jpg", nil, "Duna", 0, 0, 80, 120, Theme.palette())
+assert_eq(#err_bb._ops > 0, true, "cover draws placeholder fallback on error")
+package.loaded["ui/widget/imagewidget"].new = orig_img_new
+
+Canvas.clearCache()
+local cache_bb = makeFakeBB()
+for i = 1, 26 do
+    Canvas.cover(cache_bb, "/tmp/c" .. i .. ".jpg", nil, "Book " .. i, 0, 0, 80, 120, Theme.palette())
+end
+assert_eq(Canvas.coverCacheCount() <= 24, true, "cover cache caps at 24 entries")
+
+local hv = {}
+Canvas.clearHits(hv)
+Canvas.hit(hv, 0, 0, 100, 100, function() return "bg" end, "bg")
+Canvas.hit(hv, 10, 10, 40, 40, function() return "fg" end, "fg", { on_hold = function() return "hold_fg" end })
+assert_eq(Canvas.findHit(hv, 20, 20, false).id, "fg", "findHit gives priority to topmost hit")
+assert_eq(Canvas.findHit(hv, 80, 80, false).id, "bg", "findHit finds background hit")
+assert_eq(Canvas.findHit(hv, 80, 80, true), nil, "findHit ignores non-hold hit when is_hold")
+assert_eq(Canvas.findHit(hv, 20, 20, true).id, "fg", "findHit matches hold hit")
+
+local sc0 = Scroll.compute(200, 500, 100)
+assert_eq(sc0.max_scroll, 0, "Scroll.compute returns 0 when content fits")
+local sv = {}
+Scroll.setBounds(sv, 0, 0, 600, 400, 100)
+Scroll.drawScrollbar(sv, makeFakeBB(), 0, 0, Theme.palette())
+assert_eq(sv.scrollbar, nil, "drawScrollbar clears state when max_scroll == 0")
+local changed0 = Scroll.applyY(sv, 200, 0)
+assert_eq(changed0, false, "applyY returns false when no scrollbar")
+
+local drawn_list = {}
+local items10 = {}
+for i = 1, 10 do items10[i] = { id = i } end
+local max_s = Scroll.list(sv, makeFakeBB(), items10, 0, 0, 600, 300, 0, 90, 10, function(item)
+    drawn_list[#drawn_list + 1] = item.id
+end)
+assert_eq(max_s > 0, true, "Scroll.list returns positive max_scroll")
+assert_eq(#drawn_list < 10, true, "Scroll.list culls off-screen items")
+
+local drawn_grid = {}
+local max_g = Scroll.grid(sv, makeFakeBB(), items10, 0, 0, 600, 220, 0, 3, 200, 10, function(item)
+    drawn_grid[#drawn_grid + 1] = item.id
+end)
+assert_eq(max_g > 0, true, "Scroll.grid returns positive max_scroll")
+assert_eq(#drawn_grid <= 6, true, "Scroll.grid culls rows outside viewport")
+
+Scroll.setBounds(sv, 0, 0, 600, 300, 100)
+Scroll.drawScrollbar(sv, makeFakeBB(), max_s, 0, Theme.palette())
+assert_eq(sv.scrollbar ~= nil, true, "drawScrollbar records geometry")
+local ch_mid, mid_val = Scroll.applyY(sv, 200, 0)
+assert_eq(ch_mid, true, "applyY moves scroll at midpoint")
+assert_eq(mid_val > 0 and mid_val <= max_s, true, "applyY clamps inside [0, max_scroll]")
+local _, end_val = Scroll.applyY(sv, 9999, 0)
+assert_eq(end_val, max_s, "applyY clamps bottom to max_scroll")
+local drag_rects = Scroll.paintDragThumb(sv, makeFakeBB(), 300, Theme.palette())
+assert_eq(type(drag_rects) == "table" and #drag_rects == 2, true, "paintDragThumb returns old and new small rects")
+assert_eq(drag_rects[1].h <= sv.scrollbar.thumb_h + 2, true, "drag rect height stays thumb-sized")
+assert_eq(drag_rects[2].h <= sv.scrollbar.thumb_h + 2, true, "old drag rect height stays thumb-sized")
+
+local SkoobPopup = require("skoob_popup")
+local p_prev_w, p_prev_h = screen_w, screen_h
+screen_w, screen_h = 600, 800
+
+local function hitById(view, id)
+    for _i, hb in ipairs(view.hitboxes or {}) do
+        if hb.id == id then
+            return hb
+        end
+    end
+    return nil
+end
+
+local popup_ev = {}
+local disc_popup = SkoobPopup:new({
+    connected = false,
+    on_login = function() popup_ev[#popup_ev + 1] = "login" end,
+    on_open_hub = function() popup_ev[#popup_ev + 1] = "hub" end,
+})
+disc_popup:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(disc_popup, "login") ~= nil, true, "disconnected popup has login hit")
+assert_eq(hitById(disc_popup, "open_hub") ~= nil, true, "disconnected popup has open_hub hit")
+hitById(disc_popup, "login").callback()
+hitById(disc_popup, "open_hub").callback()
+assert_eq(popup_ev[1], "login", "disconnected popup fires login")
+assert_eq(popup_ev[2], "hub", "disconnected popup fires open_hub")
+
+local unlink_ev = {}
+local unlink_popup = SkoobPopup:new({
+    connected = true,
+    user_label = "@reader",
+    doc_title = "Neuromancer",
+    doc_author = "William Gibson",
+    on_link = function() unlink_ev[#unlink_ev + 1] = "link" end,
+    on_open_hub = function() unlink_ev[#unlink_ev + 1] = "hub" end,
+})
+unlink_popup:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(unlink_popup, "link") ~= nil, true, "unlinked popup has link hit")
+assert_eq(hitById(unlink_popup, "open_hub") ~= nil, true, "unlinked popup has open_hub hit")
+hitById(unlink_popup, "link").callback()
+assert_eq(unlink_ev[1], "link", "unlinked popup fires link")
+
+local link_ev = {}
+local closed_outside = false
+local link_popup = SkoobPopup:new({
+    connected = true,
+    user_label = "@reader",
+    link = { edition_id = 1, title = "1984", author = "George Orwell", status = "reading", rating = 4, pages = 336 },
+    status_label = "Lendo",
+    percent = 0.42,
+    progress_summary = "42% • p. 141 / 336",
+    pending_count = 1,
+    on_sync = function() link_ev[#link_ev + 1] = "sync" end,
+    on_comment = function() link_ev[#link_ev + 1] = "comment" end,
+    on_status = function() link_ev[#link_ev + 1] = "status" end,
+    on_rate = function() link_ev[#link_ev + 1] = "rate" end,
+    on_details = function() link_ev[#link_ev + 1] = "details" end,
+    on_open_hub = function() link_ev[#link_ev + 1] = "hub" end,
+    on_close = function() closed_outside = true end,
+})
+link_popup:paintTo(makeFakeBB(), 0, 0)
+for _i, id in ipairs({ "close", "sync", "comment", "status", "rate", "details", "open_hub", "cover" }) do
+    assert_eq(hitById(link_popup, id) ~= nil, true, "linked popup exposes hit: " .. id)
+end
+for _i, id in ipairs({ "sync", "comment", "status", "rate", "details", "open_hub" }) do
+    hitById(link_popup, id).callback()
+end
+assert_eq(table.concat(link_ev, ","), "sync,comment,status,rate,details,hub", "linked popup fires all callbacks")
+link_popup:onTapPopup(nil, { pos = { x = 1, y = 1 } })
+assert_eq(closed_outside, true, "linked popup closes when tapped outside")
+
+screen_w, screen_h = p_prev_w, p_prev_h
+
+local SkoobHub = require("skoob_hub")
+do
+local h_prev_w, h_prev_h = screen_w, screen_h
+screen_w, screen_h = 600, 800
+
+local disc_hub = SkoobHub:new({ connected = false })
+disc_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(disc_hub, "login") ~= nil, true, "hub disconnected has login hit")
+assert_eq(hitById(disc_hub, "open_settings") ~= nil, true, "hub disconnected has settings hit")
+
+local load_more_calls = 0
+local held_book = nil
+local many_books = {}
+for i = 1, 12 do
+    many_books[i] = {
+        edition_id = i,
+        title = "Livro " .. i,
+        author = "Autor " .. i,
+        status = (i % 3 == 0) and "read" or ((i % 2 == 0) and "want_to_read" or "reading"),
+        pages = 200 + i * 10,
+        rating = (i % 5) + 1,
+    }
+end
+local shelf_hub = SkoobHub:new({
+    connected = true,
+    user_label = "@reader",
+    active_tab = "shelf",
+    pending_count = 2,
+    shelf = {
+        filter = "reading",
+        sort = "default",
+        view_mode = "grid",
+        items = many_books,
+        page = 1,
+        total_pages = 3,
+        loading_more = false,
+    },
+    get_progress_fn = function(b) return b.edition_id == 1 and 0.42 or nil end,
+    status_label_fn = function(k) return k end,
+    on_shelf_load_more = function() load_more_calls = load_more_calls + 1 end,
+    on_shelf_book_hold = function(b) held_book = b end,
+})
+shelf_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(shelf_hub, "tab:shelf") ~= nil, true, "hub navbar shelf tab")
+assert_eq(hitById(shelf_hub, "tab:search") ~= nil, true, "hub navbar search tab")
+assert_eq(hitById(shelf_hub, "tab:profile") ~= nil, true, "hub navbar profile tab")
+assert_eq(hitById(shelf_hub, "tab:queue") ~= nil, true, "hub navbar queue tab")
+assert_eq(hitById(shelf_hub, "book:1") ~= nil, true, "hub grid renders book:1")
+assert_eq(hitById(shelf_hub, "toolbar:filter") ~= nil, true, "hub shelf has filter pill")
+assert_eq(hitById(shelf_hub, "toolbar:sort") ~= nil, true, "hub shelf has sort pill")
+assert_eq(hitById(shelf_hub, "toolbar:view") ~= nil, true, "hub shelf has view toggle")
+assert_eq(hitById(shelf_hub, "toolbar:search") ~= nil, true, "hub shelf has search pill")
+hitById(shelf_hub, "book:1").on_hold()
+assert_eq(held_book and held_book.edition_id, 1, "hub shelf hold fires on_shelf_book_hold")
+
+shelf_hub:scrollToEnd()
+shelf_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(load_more_calls, 0, "paintTo does not invoke on_shelf_load_more directly")
+assert_eq(hitById(shelf_hub, "shelf:load_more") ~= nil, true, "shelf shows Load more pill at bottom")
+hitById(shelf_hub, "shelf:load_more").callback()
+assert_eq(load_more_calls, 1, "tapping Load more triggers on_shelf_load_more")
+shelf_hub.shelf.loading_more = true
+shelf_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(load_more_calls, 1, "loading_more blocks duplicate on_shelf_load_more")
+
+shelf_hub:update({ shelf = { view_mode = "list", loading_more = false } })
+shelf_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(shelf_hub, "book:1") ~= nil, true, "hub list view renders book:1")
+
+local offline_hub = SkoobHub:new({
+    connected = true,
+    active_tab = "shelf",
+    shelf = { filter = "reading", items = {}, offline = true },
+})
+offline_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(offline_hub, "retry") ~= nil, true, "offline shelf exposes retry hit")
+assert_eq(hitById(offline_hub, "tab:queue") ~= nil, true, "offline shelf keeps queue tab accessible")
+
+local search_hub_link = SkoobHub:new({
+    connected = true,
+    active_tab = "search",
+    search = { query = "Duna", items = sample_books, can_link = true },
+})
+search_hub_link:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(search_hub_link, "search:prompt") ~= nil, true, "search tab has prompt hit")
+assert_eq(hitById(search_hub_link, "search:act:1") ~= nil, true, "search tab has link action hit")
+
+local prof_hub = SkoobHub:new({
+    connected = true,
+    active_tab = "profile",
+    user = { name = "Reader", username = "reader", bio = "Sci-fi fan" },
+    stats = {
+        year = 2026,
+        goal_pct = 60,
+        goal_books = "Lidos 6 de 10",
+        goal_read_pages = "1.200",
+        goal_total_pages = "2.000",
+        goal_current_pace = "Atual: 4 p./dia",
+        goal_ideal_pace = "Ideal: 5 p./dia",
+        pages_read = "1.200",
+        streak = "7",
+        average_rating = "4.5",
+        reading_rhythm = "4 págs/dia",
+        month_reads = { { title = "Jan", count = 2 }, { title = "Fev", count = 0 }, { title = "Mar", count = 3 } },
+    },
+})
+prof_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(prof_hub.max_scroll >= 0, true, "profile computes max_scroll")
+
+local queue_empty_hub = SkoobHub:new({
+    connected = true,
+    active_tab = "queue",
+    outbox = {},
+    pending_count = 0,
+})
+queue_empty_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(queue_empty_hub, "open_settings") ~= nil, true, "empty queue exposes settings shortcut")
+
+local queue_hub = SkoobHub:new({
+    connected = true,
+    active_tab = "queue",
+    outbox = {
+        { kind = "progress", edition_id = 1, title = "1984", value = "p. 120" },
+        { kind = "rating", edition_id = 2, title = "Duna", value = "5 ★" },
+    },
+    pending_count = 2,
+})
+queue_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(queue_hub, "queue:flush") ~= nil, true, "non-empty queue exposes flush button")
+
+local detail_closed = false
+local detail_hub = SkoobHub:new({
+    connected = true,
+    return_to_reader = true,
+    page_stack = {
+        {
+            name = "book_detail",
+            data = {
+                book = sample_books[1],
+                details = { title = "1984", author = "George Orwell", about = "<p>" .. string.rep("Big Brother is watching you. ", 20) .. "</p>" },
+                history = {
+                    { date = "21/12/2026", history = { progress = 33, pages_count = "110 / 336" }, text = "Final incrível!", is_spoiler = true },
+                },
+                is_linked = true,
+                progress_pct = 0.33,
+                expanded = false,
+                revealed_spoilers = {},
+            },
+        },
+    },
+    status_label_fn = function(k) return k end,
+    on_close = function() detail_closed = true end,
+})
+detail_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(detail_hub, "header:back") ~= nil, true, "detail sub-page has back button")
+assert_eq(hitById(detail_hub, "spoiler:1") ~= nil, true, "detail masks spoiler with tappable target")
+hitById(detail_hub, "spoiler:1").callback()
+assert_eq(detail_hub.page_stack[1].data.revealed_spoilers[1], true, "tapping spoiler reveals entry")
+local syn_btn = hitById(detail_hub, "detail:synopsis_toggle")
+assert_eq(syn_btn ~= nil, true, "long synopsis exposes expand toggle")
+syn_btn.callback()
+assert_eq(detail_hub.page_stack[1].data.expanded, true, "synopsis toggle expands text")
+
+detail_hub:onSwipeHub(nil, { direction = "east", pos = { x = 40, y = 400 } })
+assert_eq(detail_closed, true, "east swipe from left third pops direct detail and closes hub")
+
+local stack_hub = SkoobHub:new({ connected = true, active_tab = "shelf" })
+stack_hub:pushPage("settings", { rows = { { key = "auto_sync", kind = "toggle", label = "Auto-sync", value_bool = true } } })
+stack_hub:paintTo(makeFakeBB(), 0, 0)
+assert_eq(hitById(stack_hub, "setting:auto_sync") ~= nil, true, "settings page exposes toggle hit")
+local popped = stack_hub:popPage()
+assert_eq(popped, true, "popPage returns true when sub-page popped")
+assert_eq(#stack_hub.page_stack, 0, "popPage returns to root tab")
+
+scheduled_tasks = {}
+unscheduled_tasks = {}
+local cov_hub = SkoobHub:new({
+    connected = true,
+    active_tab = "shelf",
+    get_cover_fn = function() return nil end,
+    download_cover_fn = function() return true end,
+})
+cov_hub:enqueueMissingCovers({ { edition_id = 10, cover_filename = "https://example.com/a.jpg" } })
+assert_eq(#scheduled_tasks, 1, "enqueueMissingCovers schedules background tick")
+cov_hub:onCloseWidget()
+assert_eq(#unscheduled_tasks, 1, "onCloseWidget cancels pending cover queue task")
+
+screen_w, screen_h = h_prev_w, h_prev_h
+end
+
+-- Final review regression tests (Critical + Important)
+do
+local orig_img_new_rev = package.loaded["ui/widget/imagewidget"].new
+local captured_img_opts = nil
+local freed_caller_img = false
+package.loaded["ui/widget/imagewidget"].new = function(_self, o)
+    captured_img_opts = o
+    return {
+        _bb = {
+            _inverted = false,
+            copy = function(s) return s end,
+            getWidth = function() return 4 end,
+            getHeight = function() return 4 end,
+            invertRect = function(s) s._inverted = true end,
+        },
+        _is_straight_alpha = true,
+        _render = function() end,
+        paintTo = function() end,
+        free = function()
+            if o.image_disposable ~= false and o.image ~= nil then
+                freed_caller_img = true
+            end
+        end,
+    }
+end
+Canvas.clearCache()
+Canvas.cover(makeFakeBB(), nil, { fake = true }, "Test", 0, 0, 80, 120, Theme.palette())
+assert_eq(captured_img_opts.image_disposable, false, "caller cover image sets image_disposable=false")
+assert_eq(freed_caller_img, false, "caller cover image is not freed")
+
+local av_bb = makeFakeBB()
+Canvas.avatar(av_bb, "/tmp/av_test.jpg", "Reader", 0, 0, 64, Theme.palette())
+local filled_rrect_over_avatar = false
+for _i, op in ipairs(av_bb._ops) do
+    if op.op == "rrect" and op.w == 64 and op.h == 64 then
+        filled_rrect_over_avatar = true
+    end
+end
+assert_eq(filled_rrect_over_avatar, false, "avatar does not paint solid filled circle over image")
+
+local inv_bb_ok = false
+package.loaded["ui/widget/imagewidget"].new = function(_self, o)
+    local w = {
+        _bb = {
+            copy = function(s) return s end,
+            getWidth = function() return 4 end,
+            getHeight = function() return 4 end,
+            invertRect = function() inv_bb_ok = true end,
+        },
+        _is_straight_alpha = true,
+        _render = function() end,
+        paintTo = function() end,
+    }
+    return w
+end
+Canvas.clearCache()
+Canvas.icon(makeFakeBB(), "sync", 0, 0, 20, { pal = Theme.palette(), invert = true })
+assert_eq(inv_bb_ok, true, "inverted icon inverts rendered _bb in day mode")
+package.loaded["ui/widget/imagewidget"].new = orig_img_new_rev
+
+color_mode = false
+night_mode = true
+hw_invert_mode = true
+local hwn = Theme.palette()
+assert_eq(hwn.bg, "#FFFFFF", "e-ink HW-inverted night mode avoids double inversion (bg stays WHITE)")
+assert_eq(hwn.ink, "#000000", "e-ink HW-inverted night mode avoids double inversion (ink stays BLACK)")
+hw_invert_mode = false
+night_mode = false
+
+dirty_calls = {}
+local pan_pw, pan_ph = screen_w, screen_h
+screen_w, screen_h = 600, 800
+local pan_books = {}
+for i = 1, 12 do
+    pan_books[i] = { edition_id = i, title = "Book " .. i, author = "Auth " .. i, status = "reading", pages = 200 }
+end
+local pan_hub = SkoobHub:new({
+    connected = true,
+    active_tab = "shelf",
+    shelf = { filter = "reading", view_mode = "list", items = pan_books, page = 1, total_pages = 1 },
+})
+pan_hub:paintTo(makeFakeBB(), 0, 0)
+pan_hub._dragging_sb = true
+local old_screen_bb = package.loaded["device"].screen.bb
+package.loaded["device"].screen.bb = makeFakeBB()
+pan_hub:onPanHub(nil, { pos = { x = 590, y = 400 } })
+package.loaded["device"].screen.bb = old_screen_bb
+screen_w, screen_h = pan_pw, pan_ph
+assert_eq(#dirty_calls > 0 and dirty_calls[1].widget == nil, true, "onPanHub uses nil widget for fast partial refresh")
+
+local ret_hub = SkoobHub:new({
+    connected = true,
+    return_to_reader = true,
+    page_stack = { { name = "book_detail", data = { book = sample_books[1] } } },
+})
+ret_hub:paintTo(makeFakeBB(), 0, 0)
+hitById(ret_hub, "tab:shelf").callback()
+assert_eq(ret_hub.return_to_reader, false, "switching navbar tab clears return_to_reader")
+
+do
+local real_q_bb = makeFakeBB()
+local real_q_hub = SkoobHub:new({
+    connected = true,
+    active_tab = "queue",
+    outbox = {
+        { type = "progress", edition_id = 1, progress_type = "pages", progress_value = 120, text = "Bom cap!" },
+        { type = "rating", edition_id = 2, rating = 4 },
+    },
+    pending_count = 2,
+})
+real_q_hub:paintTo(real_q_bb, 0, 0)
+local saw_pg, saw_rating = false, false
+for _i, op in ipairs(real_q_bb._ops) do
+    if op.op == "text" and tostring(op.text):find("120") then saw_pg = true end
+    if op.op == "text" and tostring(op.text):find("4 ★") then saw_rating = true end
+end
+assert_eq(saw_pg and saw_rating, true, "queue tab renders real sync outbox progress and rating fields")
+end
+
+closed_widgets = {}
+local h1 = plugin:openHub({ tab = "shelf" })
+local h2 = plugin:openHub({ tab = "profile" })
+local closed_h1 = false
+for _i, cw in ipairs(closed_widgets) do
+    if cw == h1 then closed_h1 = true end
+end
+assert_eq(closed_h1, true, "openHub closes previous active_hub before showing new one")
+assert_eq(plugin.active_hub, h2, "active_hub points to newest hub")
+end
+
+do
+local ok_ffi, ffi = pcall(require, "ffi")
+if ok_ffi and ffi then
+    ffi.cdef[[ typedef struct { uint8_t r; } skoob_test_color_t; ]]
+    local TestColor = ffi.metatype("skoob_test_color_t", {
+        __eq = function(self, color)
+            return self.r == color.r
+        end,
+    })
+    local c_black = TestColor(0)
+    local c_white = TestColor(255)
+    local c_gray = TestColor(128)
+    local cdata_bb = makeFakeBB()
+    cdata_bb.paintRoundedRect = function() end
+    cdata_bb.paintRoundedRectRGB32 = function() end
+
+    Canvas.box(cdata_bb, 0, 0, 80, 32, { background = c_black, border = false, radius = 8 })
+    Canvas.box(cdata_bb, 0, 0, 80, 32, { background = c_black, border = true, border_color = c_white, radius = 8 })
+    Canvas.box(cdata_bb, 0, 0, 80, 32, { background = c_black, border = true, border_color = c_white, radius = 0 })
+    Canvas.box(cdata_bb, 0, 0, 80, 32, { background = nil, border = true, border_color = c_white, radius = 8 })
+
+    local cdata_pal = {
+        accent = c_black,
+        accent_soft = c_white,
+        accent_text = c_white,
+        bg = c_white,
+        surface = c_white,
+        surface_alt = c_white,
+        ink = c_black,
+        text = c_black,
+        muted = c_gray,
+        text_muted = c_gray,
+        soft = c_gray,
+        track = c_gray,
+        border = c_black,
+        border_strong = c_black,
+        button_bg = c_black,
+        button_text = c_white,
+        fill = c_black,
+        badge_bg = c_white,
+        badge_fg = c_black,
+        badge_border = c_black,
+        star = c_black,
+        chart_bar = c_black,
+        chart_empty = c_gray,
+        is_color = false,
+        is_night = false,
+    }
+    Canvas.pill(cdata_bb, 0, 0, 120, 36, "Lendo", { active = true, pal = cdata_pal })
+
+    local orig_accent = package.loaded["common/ui/accent"]
+    package.loaded["common/ui/accent"] = {
+        isEnabled = function() return true end,
+        color = function() return c_black end,
+        foreground = function() return c_white end,
+    }
+    local zen_pal = Theme.palette()
+    package.loaded["common/ui/accent"] = orig_accent
+    assert_eq(zen_pal.button_bg.r, 0, "Theme.palette handles FFI cdata ZenOS accent bg without __eq nil crash")
+    assert_eq(zen_pal.button_text.r, 255, "Theme.palette handles FFI cdata ZenOS accent fg without __eq nil crash")
+
+    Canvas.cover(cdata_bb, nil, c_gray, "Capa", 0, 0, 60, 90, cdata_pal)
+    local fake_covers = Covers:new("/tmp")
+    local got_img = fake_covers:localCoverImage({ document = { getCoverPageImage = function() return c_gray end } })
+    assert_eq(got_img and got_img.r == 128, true, "Covers:localCoverImage handles FFI cdata image without __eq nil crash")
+end
+end
+
+do
+local orig_scale = package.loaded["device"].screen.scaleBySize
+local orig_size_fn = package.loaded["ui/rendertext"].sizeUtf8Text
+local orig_w, orig_h = screen_w, screen_h
+screen_w, screen_h = 600, 800
+package.loaded["device"].screen.scaleBySize = function(_self, v) return v * 0.82 end
+package.loaded["ui/rendertext"].sizeUtf8Text = function(_self, _x, max_w, face, text, _kern, bold)
+    local n = 0
+    for _ in tostring(text or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do n = n + 1 end
+    local cw = bold and 11 or 9
+    return { x = math.min(max_w or 9999, n * cw), y = face and face.size or 16 }
+end
+
+local tb_bb = makeFakeBB()
+local tb_hub = SkoobHub:new({
+    connected = true,
+    active_tab = "shelf",
+    shelf = { filter = "want_to_read", sort = "default", view_mode = "grid", items = sample_books, page = 1, total_pages = 1 },
+})
+tb_hub:paintTo(tb_bb, 0, 0)
+
+local saw_want, saw_sort, saw_search, saw_ell = false, false, false, false
+for _i, op in ipairs(tb_bb._ops) do
+    if op.op == "text" then
+        local txt = tostring(op.text or "")
+        if txt == "Quero ler" then saw_want = true end
+        if txt == "Ordenar" then saw_sort = true end
+        if txt == "Buscar" then saw_search = true end
+        if txt:find("…") then saw_ell = true end
+    end
+end
+assert_eq(saw_want, true, "600px toolbar renders full 'Quero ler' label without truncation")
+assert_eq(saw_sort, true, "600px toolbar renders full 'Ordenar' label without truncation")
+assert_eq(saw_search, true, "600px toolbar renders full 'Buscar' label without truncation")
+assert_eq(saw_ell, false, "600px toolbar has no ellipsized pill labels")
+
+local close_called = false
+tb_hub.on_close = function() close_called = true end
+tb_hub:paintTo(makeFakeBB(), 0, 0)
+local hclose = hitById(tb_hub, "header:close")
+assert_eq(hclose ~= nil, true, "root hub header has visible close button")
+hclose.callback()
+assert_eq(close_called, true, "tapping header:close closes hub")
+
+local shown_sheets = {}
+local orig_show = package.loaded["ui/uimanager"].show
+package.loaded["ui/uimanager"].show = function(_self, w) shown_sheets[#shown_sheets + 1] = w end
+local menu_hub = plugin:openHub({ tab = "shelf" })
+menu_hub.on_header_menu()
+package.loaded["ui/uimanager"].show = orig_show
+local last_sheet = shown_sheets[#shown_sheets]
+local has_close_action = false
+local close_act = nil
+for _i, a in ipairs(last_sheet and last_sheet.actions or {}) do
+    if a.id == "close" then
+        has_close_action = true
+        close_act = a
+    end
+end
+assert_eq(has_close_action, true, "header menu includes close action to exit Skoob panel")
+closed_widgets = {}
+close_act.callback()
+local hub_closed_by_menu = false
+for _i, cw in ipairs(closed_widgets) do
+    if cw == menu_hub then hub_closed_by_menu = true end
+end
+assert_eq(hub_closed_by_menu, true, "header menu close action closes hub")
+
+package.loaded["device"].screen.scaleBySize = orig_scale
+package.loaded["ui/rendertext"].sizeUtf8Text = orig_size_fn
+screen_w, screen_h = orig_w, orig_h
+end
+
+do
+local orig_scale = package.loaded["device"].screen.scaleBySize
+local orig_size_fn = package.loaded["ui/rendertext"].sizeUtf8Text
+local orig_w, orig_h = screen_w, screen_h
+screen_w, screen_h = 600, 800
+package.loaded["device"].screen.scaleBySize = function(_self, v) return v * 0.82 end
+package.loaded["ui/rendertext"].sizeUtf8Text = function(_self, _x, max_w, face, text, _kern, bold)
+    local n = 0
+    for _ in tostring(text or ""):gmatch("[%z\1-\127\194-\244][\128-\191]*") do n = n + 1 end
+    local cw = bold and 9 or 8
+    return { x = math.min(max_w or 9999, n * cw), y = face and face.size or 16 }
+end
+
+local pop_bb = makeFakeBB()
+local pop_full = SkoobPopup:new({
+    connected = true,
+    user_label = "Pedro",
+    link = { edition_id = 1, title = "1984", author = "George Orwell", status = "reading", rating = 0, synced_at = os.time() },
+    status_label = "Lendo",
+    percent = 0.12,
+    pending_count = 0,
+})
+pop_full:paintTo(pop_bb, 0, 0)
+
+local saw_reading, saw_sync, bad_ell = false, false, false
+for _i, op in ipairs(pop_bb._ops) do
+    if op.op == "text" then
+        local txt = tostring(op.text or "")
+        if txt == "Lendo" then saw_reading = true end
+        if txt == "Sincronizar" then saw_sync = true end
+        if txt:find("…") and (txt:find("^Len") or txt:find("^Sincroniz")) then bad_ell = true end
+    end
+end
+assert_eq(saw_reading, true, "popup renders full 'Lendo' status badge without truncation")
+assert_eq(saw_sync, true, "popup renders full 'Sincronizar' circle label without truncation")
+assert_eq(bad_ell, false, "popup does not ellipsize 'Lendo' or 'Sincronizar'")
+
+package.loaded["device"].screen.scaleBySize = orig_scale
+package.loaded["ui/rendertext"].sizeUtf8Text = orig_size_fn
+screen_w, screen_h = orig_w, orig_h
+end
+
+print("ALL SKOOB TESTS PASSED")

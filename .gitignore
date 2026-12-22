@@ -1,0 +1,18 @@
+# Local reference artifacts & large binaries (never commit)
+*.apk
+*.zip
+handoff.md
+docs/superpowers/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Runtime / temp
+*.log
+*.tmp

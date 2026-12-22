@@ -1,0 +1,49 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LuaJIT
+        run: sudo apt-get update && sudo apt-get install -y luajit
+
+      - name: Check Lua syntax
+        run: |
+          for f in skoob.koplugin/*.lua skoob.koplugin/l10n/*.lua tests/*.lua; do
+            luajit -b "$f" /dev/null
+          done
+
+      - name: Run unit tests
+        run: luajit tests/test_skoob.lua
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package skoob.koplugin.zip
+        run: |
+          zip -r skoob.koplugin.zip skoob.koplugin -x "*.DS_Store"
+          unzip -l skoob.koplugin.zip
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: skoob.koplugin.zip
+          generate_release_notes: true
