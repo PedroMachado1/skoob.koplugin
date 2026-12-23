@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-KOReader-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Version](https://img.shields.io/badge/version-2.1.2-black.svg)
+![Version](https://img.shields.io/badge/version-2.5.0-black.svg)
 
 > **Disclaimer / Aviso:** Unofficial community plugin. Not affiliated with, endorsed by, or sponsored by Skoob.
 > Plugin comunitário não oficial. Sem vínculo, endosso ou patrocínio do Skoob.
@@ -23,15 +23,18 @@ A minimal, high-contrast **KOReader** plugin to sync reading progress, bookshelf
 | :---: | :---: | :---: | :---: |
 | ![Book Details](assets/screenshots/book-details.jpg) | ![Profile and Annual Goal](assets/screenshots/profile-goal.jpg) | ![Offline Queue](assets/screenshots/queue.jpg) | ![KOReader Menu](assets/screenshots/menu.jpg) |
 
-### Highlights (v2.1.0)
+### Highlights (v2.5.0)
 
+- **Optional Z-Library integration (`skoob_zlibrary.lua`):** disabled by default; adds a **Download** button on Book Details (dimmed when off, prompts to enable or install `zlibrary.koplugin`). Supports **Search results** (default) and **Auto-download** modes, searching ISBN first with `title + author` fallback and reusing Z-Library's filters, session, and pagination.
+- **Enriched Book Details:** larger cover, fixed Skoob 5.7.1 synopsis (`details.about.description`), community rating card (average, stars, total ratings, 5★–1★ distribution), and estimated reading time alongside publisher/ISBN.
+- **Redesigned Profile & Goal:** circular masked avatar (no corner bleed), cleaner high-contrast editorial layout, yearly **Ratings** / **Reviews** counts, and top 3 **Most read genres**.
 - **Passwordless e-mail link login (`skoob_link_login.lua`):** supports both legacy e-mail + password accounts and new Skoob accounts via e-mail login link — with a temporary local Wi-Fi QR page to paste the link from your phone (plus manual fallback and automatic SendGrid redirect resolution).
 
 - **Direct `paintTo` UI & Scroll Engine (`skoob_canvas.lua`, `skoob_scroll.lua`):** crisp e-ink contrast, real vertical scrolling (swipe, partial-repaint scrollbar drag, `PgFwd`/`PgBack` keys), bounded cover cache (24 entries), and zero `VerticalGroup`/`HorizontalGroup` nesting.
 - **Full-screen Central Hub (`skoob_hub.lua`, `skoob_hub_pages.lua`):** bottom tab bar (`Shelf`, `Search`, `Profile`, `Queue` with offline badge), cover grid & hairline list, local sorting, background cover queue, hold context sheet, infinite pagination, scrollable profile with monthly bar chart, expandable synopsis, spoiler tap-to-reveal, and pill toggle settings.
 - **Quick Reader Popup (`skoob_popup.lua`):** compact modal inside the reader with disconnected/unlinked/linked states, circular quick actions (`Sync`, `Comment`, `Status`, `Rate`), `Details & comments`, and `Open Skoob Hub`.
 - **Adaptive Theme (`skoob_theme.lua`):** crisp grayscale e-ink, `#1D9BF0` color mode, automatic `night_mode`, and optional `common/ui/accent` interop when ZenOS is installed.
-- **21 monochrome SVG icons** in `skoob.koplugin/icons/` with text fallbacks.
+- **22 monochrome SVG icons** in `skoob.koplugin/icons/` with text fallbacks.
 - **Dispatcher actions:** `skoob_open_panel`, `skoob_open_shelf`, `skoob_open_profile`, `skoob_sync_now`, `skoob_link_book`, `skoob_set_status`.
 - **Localization:** English base strings + **Brazilian Portuguese** in `skoob.koplugin/l10n/pt_BR.lua`.
 
@@ -74,8 +77,11 @@ zip -r skoob.koplugin.zip skoob.koplugin -x "*.DS_Store"
 
 Plugin minimalista e fluido (inspirado na filosofia **ZenLabs / ZenOS / ZenPM**) para sincronizar progresso de leitura, status da estante, avaliações, comentários e acompanhar sua **Meta Anual** do **Skoob** diretamente no **KOReader**.
 
-### Destaques da v2.1.0
+### Destaques da v2.5.0
 
+- **Integração opcional com Z-Library (`skoob_zlibrary.lua`):** desativada por padrão; exibe o botão **Baixar** nos Detalhes do Livro (apagado quando desligada, pergunta se deseja ativar ou avisa para instalar o `zlibrary.koplugin`). Suporta os modos **Abrir busca** (padrão) e **Download automático**, buscando por ISBN com fallback para `título + autor` e reaproveitando filtros, sessão e paginação do Z-Library.
+- **Detalhes do Livro aprimorados:** capa maior, sinopse corrigida para o formato `SectionResponse` do Skoob 5.7.1 (`details.about.description`), card de avaliação geral (média, estrelas, total e distribuição 5★–1★) e tempo estimado de leitura junto à editora/ISBN.
+- **Perfil e Meta reformulados:** avatar circular com recorte real (sem vazar nos cantos), layout editorial de alto contraste, contagem anual de **Avaliações** / **Resenhas** e **Gêneros mais lidos** (top 3).
 - **Login por link no e-mail (`skoob_link_login.lua`):** suporte tanto às contas antigas (e-mail + senha) quanto às contas novas sem senha, com QR code local no Wi-Fi para colar o link pelo celular (além de fallback manual e resolução automática do redirect do SendGrid).
 
 - **Motor gráfico direto em `paintTo` (`skoob_canvas.lua`, `skoob_scroll.lua`):** alto contraste em telas e-ink (branco puro, tinta preta, bordas finas, pílulas sólidas), rolagem vertical real (swipe, arraste parcial da scrollbar sem re-renderizar cards, botões físicos `PgFwd`/`PgBack`) e zero dependência de `VerticalGroup`/`HorizontalGroup`.
@@ -87,7 +93,7 @@ Plugin minimalista e fluido (inspirado na filosofia **ZenLabs / ZenOS / ZenPM**)
   - **Detalhes e Configurações:** sinopse expansível, histórico/comentários com spoiler tocável para revelar e toggles em pílula.
 - **Popup rápido no leitor (`skoob_popup.lua`):** capa, progresso, 4 ações circulares (`Sincronizar`, `Comentar`, `Status`, `Avaliar`), atalho para `Detalhes e comentários` e botão `Abrir Hub Skoob`. Também exibe estado enxuto quando desconectado ou sem vínculo.
 - **Tema adaptativo e integração opcional com ZenOS (`skoob_theme.lua`):** P&B de alto contraste em e-ink, `#1D9BF0` em cor, `night_mode` automático e leitura segura de `common/ui/accent` se o ZenOS estiver ativo.
-- **21 ícones SVG monocromáticos** em `skoob.koplugin/icons/` com fallback textual.
+- **22 ícones SVG monocromáticos** em `skoob.koplugin/icons/` com fallback textual.
 - **Ações no Dispatcher:** `skoob_open_panel`, `skoob_open_shelf`, `skoob_open_profile`, `skoob_sync_now`, `skoob_link_book`, `skoob_set_status`.
 - **i18n comunitário:** inglês base + catálogo **Português (Brasil)** em `skoob.koplugin/l10n/pt_BR.lua`.
 

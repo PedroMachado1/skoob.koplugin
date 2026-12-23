@@ -786,7 +786,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.1.2", "_meta version")
+assert_eq(meta.version, "2.5.0", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -1847,5 +1847,659 @@ local srv_html = LinkLogin:new({
 local html = srv_html:formPage()
 assert_eq(html:find("Acessar minha conta", 1, true) ~= nil, true, "HTML form mentions Acessar minha conta button")
 end
+
+-- Z-Library integration tests
+;(function()
+local z_settings = makeMemSettings()
+assert_eq(z_settings:isEnabled("zlibrary_enabled", false), false, "zlibrary integration disabled by default")
+assert_eq(z_settings:zlibraryMode(), "search", "zlibrary mode defaults to search")
+z_settings:setZlibraryMode("download")
+assert_eq(z_settings:zlibraryMode(), "download", "zlibrary mode persists download")
+z_settings:setZlibraryMode("invalid")
+assert_eq(z_settings:zlibraryMode(), "download", "invalid zlibrary mode ignored")
+
+local SkoobZlib = require("skoob_zlibrary")
+
+-- buildQueries prefers ISBN-13, falls back to ISBN-10, then title + author
+local q1 = SkoobZlib.buildQueries(
+    { title = "Duna", author = "Frank Herbert" },
+    { title = "Duna", author = "Frank Herbert", isbn13 = "978-8576573135", isbn10 = "857657313X" }
+)
+assert_eq(#q1, 2, "buildQueries returns isbn and title+author")
+assert_eq(q1[1], "9788576573135", "buildQueries cleans ISBN-13 first")
+assert_eq(q1[2], "Duna Frank Herbert", "buildQueries adds title+author fallback")
+
+local q2 = SkoobZlib.buildQueries(
+    { title = "1984", author = "George Orwell" },
+    { isbn10 = "853591484-6" }
+)
+assert_eq(q2[1], "8535914846", "buildQueries falls back to cleaned ISBN-10")
+assert_eq(q2[2], "1984 George Orwell", "buildQueries keeps title+author fallback")
+
+local q3 = SkoobZlib.buildQueries({ title = "O Hobbit", author = "" }, nil)
+assert_eq(#q3, 1, "buildQueries handles missing author and details")
+assert_eq(q3[1], "O Hobbit", "buildQueries returns title only")
+
+-- findInstance detects by methods regardless of localized plugin name
+local fake_zlib = {
+    name = "Biblioteca Z (localizado)",
+    performSearch = function() end,
+    downloadBook = function() end,
+    displaySearchResults = function() end,
+    login = function() end,
+}
+local fake_ui = { { name = "other" }, fake_zlib }
+assert_eq(SkoobZlib.findInstance(fake_ui), fake_zlib, "findInstance locates zlibrary child without relying on name")
+assert_eq(SkoobZlib.findInstance({ { name = "other" } }), nil, "findInstance returns nil when absent")
+
+-- Fake Z-Library modules for searchAndAct
+local searches = {}
+local displayed = nil
+local downloaded = nil
+local login_called = false
+local history_added = {}
+local notifications = {}
+local manual_search_query = nil
+
+local function makeZlibDeps(opts)
+    opts = opts or {}
+    searches = {}
+    displayed = nil
+    downloaded = nil
+    login_called = false
+    history_added = {}
+    notifications = {}
+    manual_search_query = nil
+    local inst = {
+        name = "Z-library",
+        performSearch = function() end,
+        displaySearchResults = function(_self, results, q)
+            displayed = { results = results, query = q, state = {
+                current_search_query = _self.current_search_query,
+                current_search_content_type = _self.current_search_content_type,
+                current_search_filters = _self.current_search_filters,
+                current_search_api_page_loaded = _self.current_search_api_page_loaded,
+                all_search_results_data = _self.all_search_results_data,
+                has_more_api_results = _self.has_more_api_results,
+            } }
+        end,
+        downloadBook = function(_self, book)
+            downloaded = book
+        end,
+        login = function(_self, cb)
+            login_called = true
+            if opts.on_login then opts.on_login(cb) end
+        end,
+    }
+    local api_mod = {
+        search = function(query, uid, ukey, langs, exts, order, page, ctype)
+            searches[#searches + 1] = {
+                query = query, uid = uid, ukey = ukey,
+                langs = langs, exts = exts, order = order, page = page, ctype = ctype,
+            }
+            if opts.search_fn then return opts.search_fn(query) end
+            return { results = {} }
+        end,
+    }
+    local cfg_mod = {
+        hasCredentials = function() return opts.has_creds ~= false end,
+        getUserSession = function() return { user_id = "u1", user_key = "k1" } end,
+        getSearchLanguages = function() return { "portuguese" } end,
+        getSearchExtensions = function() return { "epub" } end,
+        getSearchOrder = function() return { "popular" } end,
+        getSearchContentType = function() return "book" end,
+        addSearchHistory = function(q) history_added[#history_added + 1] = q end,
+    }
+    local ui_mod = {
+        showSearchDialog = function(_inst, q) manual_search_query = q end,
+    }
+    return { inst }, { api = api_mod, config = cfg_mod, ui = ui_mod }
+end
+
+-- Offline short-circuit
+do
+    local ui_tree, deps = makeZlibDeps()
+    local res = SkoobZlib.searchAndAct(ui_tree, { title = "Duna", author = "Frank Herbert" }, nil, {
+        mode = "search",
+        offline = true,
+        deps = deps,
+    })
+    assert_eq(res.ok, false, "offline returns ok=false")
+    assert_eq(res.reason, "offline", "offline reason reported")
+    assert_eq(#searches, 0, "offline performs no api search")
+end
+
+-- Not installed short-circuit
+do
+    local res = SkoobZlib.searchAndAct({}, { title = "Duna" }, nil, {
+        mode = "search",
+        offline = false,
+        deps = {},
+    })
+    assert_eq(res.ok, false, "missing plugin returns ok=false")
+    assert_eq(res.reason, "not_installed", "missing plugin reason reported")
+end
+
+-- Missing credentials triggers Z-Library login and resumes on success
+do
+    local authed = false
+    local ui_tree, deps = makeZlibDeps({
+        has_creds = false,
+        on_login = function(cb)
+            authed = true
+            cb(true)
+        end,
+        search_fn = function(q)
+            return { results = { { id = 99, hash = "h99", title = q } } }
+        end,
+    })
+    deps.config.hasCredentials = function() return authed end
+    local res = SkoobZlib.searchAndAct(ui_tree, { title = "Duna", author = "Frank Herbert" }, nil, {
+        mode = "search",
+        offline = false,
+        deps = deps,
+        notify = function(msg) notifications[#notifications + 1] = msg end,
+    })
+    assert_eq(login_called, true, "missing credentials invokes Z-Library login")
+    assert_eq(res.reason, "auth_required", "initial call reports auth_required")
+    assert_eq(displayed ~= nil and displayed.query == "Duna Frank Herbert", true, "resumes search after login")
+end
+
+-- ISBN empty falls back to title+author and opens search results with filters
+do
+    local ui_tree, deps = makeZlibDeps({
+        search_fn = function(q)
+            if q == "9788576573135" then return { results = {} } end
+            return { results = { { id = 1, hash = "h1", title = "Duna", format = "epub" } } }
+        end,
+    })
+    local res = SkoobZlib.searchAndAct(
+        ui_tree,
+        { title = "Duna", author = "Frank Herbert" },
+        { isbn13 = "978-8576573135" },
+        { mode = "search", offline = false, deps = deps }
+    )
+    assert_eq(res.ok, true, "fallback search succeeds")
+    assert_eq(res.action, "search", "search mode opens results")
+    assert_eq(#searches, 2, "ISBN checked first then title+author")
+    assert_eq(searches[1].query, "9788576573135", "first query is ISBN")
+    assert_eq(searches[1].langs[1], "portuguese", "reuses Z-Library language filter")
+    assert_eq(searches[1].exts[1], "epub", "reuses Z-Library extension filter")
+    assert_eq(searches[2].query, "Duna Frank Herbert", "second query is title+author")
+    assert_eq(displayed.query, "Duna Frank Herbert", "displaySearchResults receives matched query")
+    assert_eq(displayed.state.current_search_api_page_loaded, 1, "sets pagination state page=1")
+    assert_eq(displayed.state.has_more_api_results, true, "enables pagination for more results")
+    assert_eq(history_added[1], "Duna Frank Herbert", "adds matched query to Z-Library search history")
+end
+
+-- Auto-download mode calls downloadBook on first match
+do
+    local first = { id = 7, hash = "h7", title = "1984", format = "epub" }
+    local ui_tree, deps = makeZlibDeps({
+        search_fn = function()
+            return { results = { first, { id = 8, hash = "h8", title = "1984 2", format = "pdf" } } }
+        end,
+    })
+    local res = SkoobZlib.searchAndAct(
+        ui_tree,
+        { title = "1984", author = "George Orwell" },
+        { isbn13 = "9788535914849" },
+        { mode = "download", offline = false, deps = deps }
+    )
+    assert_eq(res.ok, true, "download mode succeeds")
+    assert_eq(res.action, "download", "download mode returns download action")
+    assert_eq(#searches, 1, "stops after ISBN hit without unnecessary fallback")
+    assert_eq(downloaded, first, "downloadBook receives first search result")
+end
+
+-- No results returns no_results with title fallback_query
+do
+    local ui_tree, deps = makeZlibDeps({
+        search_fn = function() return { results = {} } end,
+    })
+    local res = SkoobZlib.searchAndAct(
+        ui_tree,
+        { title = "Livro Raro", author = "Autor X" },
+        { isbn13 = "9780000000001" },
+        { mode = "search", offline = false, deps = deps }
+    )
+    assert_eq(res.ok, false, "no results returns ok=false")
+    assert_eq(res.reason, "no_results", "no results reason reported")
+    assert_eq(res.fallback_query, "Livro Raro", "fallback query uses book title for manual edit")
+end
+
+-- BookDetail always renders Download button; dimmed when zlibrary disabled, normal when enabled, and wraps 4 buttons into 2x2 on narrow screen
+do
+    local SkoobHub = require("skoob_hub")
+    local orig_w, orig_h = screen_w, screen_h
+    local orig_scale = package.loaded["device"].screen.scaleBySize
+    screen_w, screen_h = 400, 800
+    package.loaded["device"].screen.scaleBySize = function(_self, v) return v end
+
+    local dl_off_cb = false
+    local dl_off_bb = makeFakeBB()
+    local dl_off = SkoobHub:new({
+        connected = true,
+        page_stack = { { name = "book_detail", data = { book = sample_books[1], is_linked = true, zlibrary_enabled = false } } },
+        on_detail_download = function() dl_off_cb = true end,
+    })
+    dl_off:paintTo(dl_off_bb, 0, 0)
+    local hb_dl_off = hitById(dl_off, "detail:download")
+    assert_eq(hb_dl_off ~= nil, true, "detail shows download button even when zlibrary disabled")
+    local saw_muted_dl = false
+    local pal = Theme.palette()
+    for _i, op in ipairs(dl_off_bb._ops) do
+        if op.op == "text" and tostring(op.text) == "Baixar" and op.color == pal.muted then
+            saw_muted_dl = true
+        end
+    end
+    assert_eq(saw_muted_dl, true, "disabled download button renders with muted color")
+    hb_dl_off.callback()
+    assert_eq(dl_off_cb, true, "tapping dimmed download button still triggers callback")
+
+    local dl_hit = false
+    local dl_on_bb = makeFakeBB()
+    local dl_on = SkoobHub:new({
+        connected = true,
+        page_stack = { { name = "book_detail", data = { book = sample_books[1], is_linked = true, zlibrary_enabled = true } } },
+        on_detail_download = function() dl_hit = true end,
+    })
+    dl_on:paintTo(dl_on_bb, 0, 0)
+    local hb_status = hitById(dl_on, "detail:status")
+    local hb_dl = hitById(dl_on, "detail:download")
+    assert_eq(hb_dl ~= nil, true, "detail shows download button when zlibrary enabled")
+    assert_eq(hb_dl.y > hb_status.y, true, "4 detail action buttons wrap to 2x2 on narrow screens")
+    local saw_ink_dl = false
+    for _i, op in ipairs(dl_on_bb._ops) do
+        if op.op == "text" and tostring(op.text) == "Baixar" and op.color == pal.ink then
+            saw_ink_dl = true
+        end
+    end
+    assert_eq(saw_ink_dl, true, "enabled download button renders with full ink color")
+    hb_dl.callback()
+    assert_eq(dl_hit, true, "detail download hit triggers on_detail_download")
+
+    screen_w, screen_h = orig_w, orig_h
+    package.loaded["device"].screen.scaleBySize = orig_scale
+end
+
+-- downloadBookViaZlibrary when disabled: warns if missing, prompts ConfirmBox if installed
+do
+    local SkoobMod = require("main")
+    local orig_show = package.loaded["ui/uimanager"].show
+    local shown_widgets = {}
+    package.loaded["ui/uimanager"].show = function(_self, w) shown_widgets[#shown_widgets + 1] = w end
+
+    local s_inst = setmetatable({
+        settings = makeMemSettings(),
+        ui = {},
+        active_hub = nil,
+        isOnline = function() return true end,
+        notify = function(self_n, msg) self_n._last_msg = msg end,
+    }, { __index = SkoobMod })
+
+    local res_missing = s_inst:downloadBookViaZlibrary({ title = "Duna" }, nil)
+    assert_eq(res_missing.reason, "not_installed", "disabled+missing returns not_installed")
+    assert_eq(type(s_inst._last_msg) == "string" and s_inst._last_msg ~= "", true, "warns to install zlibrary when missing")
+
+    s_inst.ui = { fake_zlib }
+    package.loaded["zlibrary.api"] = { search = function() return { results = {} } end }
+    package.loaded["zlibrary.config"] = { hasCredentials = function() return true end }
+    package.loaded["zlibrary.ui"] = { showSearchDialog = function() end }
+    local top_page = { name = "book_detail", data = { book = sample_books[1], zlibrary_enabled = false } }
+    local hub_refreshed = false
+    s_inst.active_hub = {
+        currentPage = function() return top_page end,
+        update = function() hub_refreshed = true end,
+    }
+
+    shown_widgets = {}
+    local res_disabled = s_inst:downloadBookViaZlibrary({ title = "Duna" }, nil)
+    assert_eq(res_disabled.reason, "disabled", "disabled+installed returns disabled awaiting confirmation")
+    local confirm = shown_widgets[#shown_widgets]
+    assert_eq(confirm ~= nil and type(confirm.ok_callback) == "function", true, "prompts ConfirmBox to enable zlibrary")
+    confirm.ok_callback()
+    assert_eq(s_inst.settings:isEnabled("zlibrary_enabled", false), true, "confirming enables zlibrary integration")
+    assert_eq(top_page.data.zlibrary_enabled, true, "confirming updates open book_detail state")
+    assert_eq(hub_refreshed, true, "confirming refreshes hub")
+
+    package.loaded["zlibrary.api"] = nil
+    package.loaded["zlibrary.config"] = nil
+    package.loaded["zlibrary.ui"] = nil
+    package.loaded["ui/uimanager"].show = orig_show
+end
+
+-- buildSettingsRows shows toggle always, blocks enabling when Z-Library missing, and hides mode when disabled
+do
+    local SkoobMod = require("main")
+    local s_inst = setmetatable({
+        settings = makeMemSettings(),
+        ui = {},
+        shelf_state = { view_mode = "grid" },
+        notify = function(self_n, msg) self_n._last_msg = msg end,
+    }, { __index = SkoobMod })
+    local rows = s_inst:buildSettingsRows()
+    local has_toggle, has_mode = false, false
+    local toggle_row = nil
+    for _i, r in ipairs(rows) do
+        if r.key == "zlibrary_enabled" then has_toggle = true; toggle_row = r end
+        if r.key == "zlibrary_mode" then has_mode = true end
+    end
+    assert_eq(has_toggle, true, "settings always includes zlibrary_enabled toggle")
+    assert_eq(has_mode, false, "settings hides zlibrary_mode when disabled")
+    toggle_row.on_tap()
+    assert_eq(s_inst.settings:isEnabled("zlibrary_enabled", false), false, "cannot enable zlibrary when plugin missing")
+    assert_eq(type(s_inst._last_msg) == "string" and s_inst._last_msg ~= "", true, "shows warning when plugin missing")
+
+    s_inst.ui = { fake_zlib }
+    package.loaded["zlibrary.api"] = { search = function() return { results = {} } end }
+    package.loaded["zlibrary.config"] = { hasCredentials = function() return true end }
+    package.loaded["zlibrary.ui"] = { showSearchDialog = function() end }
+    toggle_row = nil
+    for _i, r in ipairs(s_inst:buildSettingsRows()) do
+        if r.key == "zlibrary_enabled" then toggle_row = r end
+    end
+    toggle_row.on_tap()
+    assert_eq(s_inst.settings:isEnabled("zlibrary_enabled", false), true, "enables zlibrary when plugin detected")
+    local mode_row = nil
+    for _i, r in ipairs(s_inst:buildSettingsRows()) do
+        if r.key == "zlibrary_mode" then mode_row = r end
+    end
+    assert_eq(mode_row ~= nil, true, "settings shows zlibrary_mode when enabled")
+    mode_row.on_tap()
+    assert_eq(s_inst.settings:zlibraryMode(), "download", "tapping zlibrary_mode cycles search -> download")
+    package.loaded["zlibrary.api"] = nil
+    package.loaded["zlibrary.config"] = nil
+    package.loaded["zlibrary.ui"] = nil
+end
+
+-- Enriched BookDetail: real Skoob 5.7.1 SectionResponse synopsis, community ratings, reading time
+do
+    local SkoobHub = require("skoob_hub")
+    local orig_w, orig_h = screen_w, screen_h
+    local orig_scale = package.loaded["device"].screen.scaleBySize
+    screen_w, screen_h = 600, 800
+    package.loaded["device"].screen.scaleBySize = function(_self, v) return v end
+
+    local long_syn = "<p>" .. string.rep("Charlie Gordon passa por um experimento científico. ", 10) .. "</p>"
+    local rich_bb = makeFakeBB()
+    local rich_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 55, title = "Flores para Algernon", author = "Daniel Keyes", pages = 288, status = "want_to_read" },
+                    details = {
+                        title = "Flores para Algernon",
+                        subtitle = "Edição comemorativa",
+                        author = "Daniel Keyes",
+                        pages = 288,
+                        about = {
+                            title = "Sobre o livro",
+                            description = long_syn,
+                        },
+                        ratings = {
+                            title = "Avaliações",
+                            average_rating = 4.7,
+                            total_ratings = "48.123 avaliações",
+                            items = {
+                                { label = "5", percentage = 76 },
+                                { label = "4", percentage = 18 },
+                                { label = "3", percentage = 4 },
+                                { label = "2", percentage = 1 },
+                                { label = "1", percentage = 1 },
+                            },
+                        },
+                    },
+                    options = {
+                        calculated_reading_time = {
+                            finish_pages_time_label = "4h 48m",
+                        },
+                    },
+                    history = {},
+                    expanded = false,
+                },
+            },
+        },
+    })
+    rich_hub:paintTo(rich_bb, 0, 0)
+    local rendered_texts = {}
+    for _i, op in ipairs(rich_bb._ops) do
+        if op.op == "text" and op.text ~= nil then
+            rendered_texts[#rendered_texts + 1] = tostring(op.text)
+        end
+    end
+    local joined = table.concat(rendered_texts, "\n")
+    assert_eq(joined:find("4.7", 1, true) ~= nil, true, "book detail renders community average rating")
+    assert_eq(joined:find("48.123 avaliações", 1, true) ~= nil, true, "book detail renders total ratings count")
+    assert_eq(joined:find("76%", 1, true) ~= nil, true, "book detail renders star distribution percentages")
+    assert_eq(joined:find("Tempo de leitura: 4h 48m", 1, true) ~= nil, true, "book detail renders official reading time in header")
+    assert_eq(joined:find("Charlie Gordon", 1, true) ~= nil, true, "book detail renders synopsis from details.about.description table")
+    assert_eq(hitById(rich_hub, "detail:synopsis_toggle") ~= nil, true, "book detail shows synopsis toggle for long table synopsis")
+
+    -- Reading time is placed beside the cover, above the action buttons (not in a separate card below)
+    local status_btn = hitById(rich_hub, "detail:status")
+    local rtime_op = nil
+    for _i, op in ipairs(rich_bb._ops) do
+        if op.op == "text" and tostring(op.text):find("Tempo de leitura: 4h 48m", 1, true) then
+            rtime_op = op
+        end
+    end
+    assert_eq(rtime_op ~= nil and rtime_op.y < status_btn.y, true, "reading time sits with ISBN/metadata above action buttons")
+    assert_eq(rtime_op ~= nil and rtime_op.x > Theme.metrics().detail_cover_w, true, "reading time sits beside the book cover")
+
+    -- Fallback estimated reading time from page count when API omits calculated_reading_time
+    local fb_bb = makeFakeBB()
+    local fb_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 56, title = "Duna", author = "Frank Herbert", pages = 288 },
+                    details = { title = "Duna", author = "Frank Herbert", pages = 288 },
+                    options = {},
+                    history = {},
+                },
+            },
+        },
+    })
+    fb_hub:paintTo(fb_bb, 0, 0)
+    local fb_texts = {}
+    for _i, op in ipairs(fb_bb._ops) do
+        if op.op == "text" and op.text ~= nil then
+            fb_texts[#fb_texts + 1] = tostring(op.text)
+        end
+    end
+    local fb_joined = table.concat(fb_texts, "\n")
+    assert_eq(fb_joined:find("Tempo de leitura: ~7h 12min", 1, true) ~= nil, true, "book detail estimates reading time from pages (~40 p/h)")
+
+    -- Reading time extracted from details.about.items when present
+    local ai_bb = makeFakeBB()
+    local ai_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 57, title = "O Hobbit", author = "J.R.R. Tolkien", pages = 336 },
+                    details = {
+                        title = "O Hobbit",
+                        author = "J.R.R. Tolkien",
+                        pages = 336,
+                        about = {
+                            title = "Sobre o livro",
+                            description = "Uma aventura.",
+                            items = {
+                                { label = "ISBN-13", value = "9788595084742" },
+                                { label = "Tempo de leitura", value = "6h 30m" },
+                            },
+                        },
+                    },
+                    options = {},
+                    history = {},
+                },
+            },
+        },
+    })
+    ai_hub:paintTo(ai_bb, 0, 0)
+    local ai_texts = {}
+    for _i, op in ipairs(ai_bb._ops) do
+        if op.op == "text" and op.text ~= nil then
+            ai_texts[#ai_texts + 1] = tostring(op.text)
+        end
+    end
+    assert_eq(table.concat(ai_texts, "\n"):find("Tempo de leitura: 6h 30m", 1, true) ~= nil, true, "book detail reads reading time from details.about.items")
+
+    screen_w, screen_h = orig_w, orig_h
+    package.loaded["device"].screen.scaleBySize = orig_scale
+end
+
+-- Circular avatar corner masking prevents diagonal square bleed
+do
+    local pal = Theme.palette()
+    local av_bb = makeFakeBB()
+    local img_mod = package.loaded["ui/widget/imagewidget"]
+    local orig_new = img_mod.new
+    img_mod.new = function(_self, opts)
+        return {
+            _opts = opts,
+            paintTo = function() end,
+        }
+    end
+    Canvas.clearCache()
+    Canvas.avatar(av_bb, "/tmp/test_avatar.jpg", "Pedro", 10, 20, 64, pal)
+    img_mod.new = orig_new
+    Canvas.clearCache()
+    local top_left_masked, bottom_right_masked = false, false
+    for _i, op in ipairs(av_bb._ops) do
+        if op.op == "rect" and op.color == pal.bg and op.h == 1 then
+            if op.x == 10 and op.y == 20 and op.w > 10 then
+                top_left_masked = true
+            end
+            if op.y == 83 and op.x + op.w == 74 and op.w > 10 then
+                bottom_right_masked = true
+            end
+        end
+    end
+    assert_eq(top_left_masked, true, "avatar masks top-left square corner with background")
+    assert_eq(bottom_right_masked, true, "avatar masks bottom-right square corner with background")
+end
+
+-- Enriched Profile & Goal: ratings/reviews counts, top 3 genres, and crisp e-ink contrast
+do
+    local SkoobHub = require("skoob_hub")
+    local orig_w, orig_h = screen_w, screen_h
+    local orig_scale = package.loaded["device"].screen.scaleBySize
+    screen_w, screen_h = 600, 800
+    package.loaded["device"].screen.scaleBySize = function(_self, v) return v end
+
+    local prof_bb = makeFakeBB()
+    local pal = Theme.palette()
+    local prof_hub = SkoobHub:new({
+        connected = true,
+        active_tab = "profile",
+        user = { name = "Pedro Machado", username = "Pedro", bio = "Skoob-doo-bee-doo" },
+        stats = {
+            year = 2026,
+            goal_pct = 100,
+            goal_books = "Lidos 3 de 3",
+            goal_read_pages = "992 páginas",
+            goal_total_pages = "992 páginas",
+            goal_current_pace = "Atual: 3 págs/dia",
+            goal_ideal_pace = "Ideal: 0 págs/dia",
+            pages_read = "1.216",
+            streak = "3",
+            average_rating = "5",
+            ratings_count = 14,
+            reviews_count = 4,
+            reading_rhythm = "4 páginas por dia • 1256 lidos na meta",
+            month_reads = {
+                { title = "Jan", count = 1 },
+                { title = "Fev", count = 0 },
+                { title = "Mar", count = 2 },
+            },
+            most_read_genres = {
+                { title = "Ficção científica", count = 5, percentage = 50 },
+                { title = "Fantasia", count = 3, percentage = 30 },
+                { title = "Romance", count = 2, percentage = 20 },
+            },
+        },
+    })
+    prof_hub:paintTo(prof_bb, 0, 0)
+    local p_texts = {}
+    local username_is_ink = false
+    local active_month_is_ink = false
+    for _i, op in ipairs(prof_bb._ops) do
+        if op.op == "text" and op.text ~= nil then
+            local t = tostring(op.text)
+            p_texts[#p_texts + 1] = t
+            if t == "@Pedro" and op.color == pal.ink then username_is_ink = true end
+            if t == "Jan" and op.color == pal.ink then active_month_is_ink = true end
+        end
+    end
+    local p_joined = table.concat(p_texts, "\n")
+    assert_eq(username_is_ink, true, "profile username uses high-contrast ink color")
+    assert_eq(active_month_is_ink, true, "active month label uses high-contrast ink color")
+    assert_eq(p_joined:find("Avaliações", 1, true) ~= nil, true, "profile shows ratings count label")
+    assert_eq(p_joined:find("14", 1, true) ~= nil, true, "profile shows ratings count value")
+    assert_eq(p_joined:find("Resenhas", 1, true) ~= nil, true, "profile shows reviews count label")
+    assert_eq(p_joined:find("Gêneros mais lidos", 1, true) ~= nil, true, "profile shows top genres section")
+    assert_eq(p_joined:find("Ficção científica", 1, true) ~= nil, true, "profile renders top genre #1")
+    assert_eq(prof_hub.max_scroll > 0, true, "profile enables scrolling when genres extend past viewport")
+    local prof_bb2 = makeFakeBB()
+    prof_hub:scrollToEnd()
+    prof_hub:paintTo(prof_bb2, 0, 0)
+    local p_texts2 = {}
+    for _i, op in ipairs(prof_bb2._ops) do
+        if op.op == "text" and op.text ~= nil then
+            p_texts2[#p_texts2 + 1] = tostring(op.text)
+        end
+    end
+    local p_joined2 = table.concat(p_texts2, "\n")
+    assert_eq(p_joined2:find("Fantasia", 1, true) ~= nil, true, "profile renders top genre #2 after scrolling")
+    assert_eq(p_joined2:find("Romance", 1, true) ~= nil, true, "profile renders top genre #3 after scrolling")
+
+    -- refreshStats parses ratings, reviews, and top 3 most_read_genres from Skoob 5.7.1 StatisticsResponse
+    local SkoobMod = require("main")
+    local rs_settings = makeMemSettings()
+    rs_settings:setTokens(VALID_JWT, VALID_JWT, "1")
+    local s_inst = setmetatable({
+        settings = rs_settings,
+        isOnline = function() return true end,
+        api = {
+            getStatistics = function()
+                return {
+                    current_year = 2026,
+                    pagemeter = { value = "1.216" },
+                    daily_streak = { value = "3" },
+                    average_rating = { value = "5" },
+                    ratings = { first_value = 14, first_description = "avaliações" },
+                    reviews = { first_value = 4, first_description = "resenhas" },
+                    most_read_genres = {
+                        title = "Gêneros",
+                        items = {
+                            { title = "Ficção", count = 5, percentage = 50 },
+                            { title = "Fantasia", count = 3, percentage = 30 },
+                            { title = "Terror", count = 2, percentage = 20 },
+                            { title = "Biografia", count = 1, percentage = 10 },
+                        },
+                    },
+                }
+            end,
+            getReadingGoal = function() return nil end,
+        },
+    }, { __index = SkoobMod })
+    local cached = s_inst:refreshStats(true)
+    assert_eq(cached.ratings_count, 14, "refreshStats stores ratings_count")
+    assert_eq(cached.reviews_count, 4, "refreshStats stores reviews_count")
+    assert_eq(type(cached.most_read_genres) == "table" and #cached.most_read_genres, 3, "refreshStats keeps top 3 genres")
+    assert_eq(cached.most_read_genres[1].title, "Ficção", "refreshStats keeps genre title")
+
+    screen_w, screen_h = orig_w, orig_h
+    package.loaded["device"].screen.scaleBySize = orig_scale
+end
+end)()
 
 print("ALL SKOOB TESTS PASSED")

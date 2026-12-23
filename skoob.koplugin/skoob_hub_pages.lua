@@ -20,6 +20,127 @@ local function stripHtml(text)
     return clean
 end
 
+local function extractSynopsis(details)
+    if type(details) ~= "table" then
+        return ""
+    end
+    local about = details.about
+    if type(about) == "string" then
+        return stripHtml(about)
+    elseif type(about) == "table" and type(about.description) == "string" then
+        local syn = stripHtml(about.description)
+        if syn ~= "" then
+            return syn
+        end
+    end
+    if type(details.description) == "string" then
+        local syn = stripHtml(details.description)
+        if syn ~= "" then
+            return syn
+        end
+    end
+    if type(details.synopsis) == "string" then
+        return stripHtml(details.synopsis)
+    end
+    return ""
+end
+
+local function formatEstimatedReadingTime(pages)
+    local p = tonumber(pages)
+    if not p or p <= 0 then
+        return nil
+    end
+    local total_minutes = math.floor(p * 60 / 40 + 0.5)
+    local hours = math.floor(total_minutes / 60)
+    local minutes = total_minutes % 60
+    if hours > 0 and minutes > 0 then
+        return T(_("~%1h %2m"), tostring(hours), tostring(minutes))
+    elseif hours > 0 then
+        return T(_("~%1h"), tostring(hours))
+    end
+    return T(_("~%1m"), tostring(math.max(1, minutes)))
+end
+
+local function extractReadingTime(details, options, pages)
+    local about = type(details) == "table" and type(details.about) == "table" and details.about or nil
+    if about and type(about.items) == "table" then
+        for _i, item in ipairs(about.items) do
+            if type(item) == "table" then
+                local lbl = tostring(item.label or item.title or item.key or ""):lower()
+                local val = type(item.value) == "string" and item.value:gsub("^%s+", ""):gsub("%s+$", "") or ""
+                if val ~= "" and (lbl:find("tempo", 1, true) or lbl:find("reading", 1, true) or lbl:find("time", 1, true)) then
+                    return { value = val, estimated = false }
+                end
+            end
+        end
+    end
+
+    local calc = type(options) == "table" and type(options.calculated_reading_time) == "table"
+        and options.calculated_reading_time or nil
+    if calc then
+        local main_lbl = type(calc.finish_pages_time_label) == "string" and calc.finish_pages_time_label or ""
+        if main_lbl ~= "" then
+            return { value = main_lbl, estimated = false }
+        end
+    end
+
+    local journey = type(details) == "table" and type(details.reading_journey) == "table"
+        and details.reading_journey or nil
+    if journey then
+        if type(journey.steps) == "table" then
+            for _i, step in ipairs(journey.steps) do
+                if type(step) == "table" and type(step.value) == "string" and step.value ~= "" then
+                    return { value = step.value, estimated = false }
+                end
+            end
+        end
+        if type(journey.description) == "string" and journey.description ~= "" then
+            return { value = stripHtml(journey.description), estimated = false }
+        end
+    end
+
+    local est = formatEstimatedReadingTime(pages)
+    if est then
+        return { value = est, estimated = true }
+    end
+    return nil
+end
+
+local function extractCommunityRating(details)
+    local ratings = type(details) == "table" and type(details.ratings) == "table" and details.ratings or nil
+    if not ratings then
+        return nil
+    end
+    local avg = tonumber(ratings.average_rating)
+    local total = ratings.total_ratings
+    local total_label = ""
+    if type(total) == "number" and total > 0 then
+        total_label = T(_("%1 ratings"), tostring(math.floor(total)))
+    elseif type(total) == "string" then
+        total_label = total:gsub("^%s+", ""):gsub("%s+$", "")
+    end
+    local items = {}
+    if type(ratings.items) == "table" then
+        for _i, item in ipairs(ratings.items) do
+            if type(item) == "table" and item.label ~= nil then
+                local pct = math.max(0, math.min(100, tonumber(item.percentage) or 0))
+                items[#items + 1] = {
+                    label = tostring(item.label),
+                    percentage = pct,
+                }
+            end
+        end
+    end
+    if (not avg or avg <= 0) and #items == 0 then
+        return nil
+    end
+    return {
+        average = avg,
+        total_label = total_label,
+        items = items,
+    }
+end
+
 local function drawCenteredState(hub, bb, x, y, w, h, pal, m, opts)
     opts = opts or {}
     local icon_sz = Theme.s(42)
@@ -448,7 +569,7 @@ end
 local function drawMonthlyChart(bb, items, x, y, w, h, pal, m)
     Canvas.box(bb, x, y, w, h, {
         background = pal.bg,
-        border_color = pal.border,
+        border_color = pal.soft,
         border_size = 1,
         radius = m.radius,
     })
@@ -462,7 +583,7 @@ local function drawMonthlyChart(bb, items, x, y, w, h, pal, m)
     local inner_w = w - m.pad * 2
     local gap = Theme.s(4)
     local col_w = math.max(Theme.s(14), math.floor((inner_w - gap * (n - 1)) / n))
-    local bar_w = math.max(Theme.s(8), math.floor(col_w * 0.68))
+    local bar_w = math.max(Theme.s(8), math.floor(col_w * 0.66))
     local max_bar_h = math.max(Theme.s(36), h - Theme.s(54))
     local base_y = y + h - Theme.s(28)
 
@@ -470,14 +591,14 @@ local function drawMonthlyChart(bb, items, x, y, w, h, pal, m)
         local c = tonumber(entry.count) or 0
         local cx = x + m.pad + (idx - 1) * (col_w + gap)
         local bx = cx + math.floor((col_w - bar_w) / 2)
-        local bar_h = (max_count > 0 and c > 0) and math.max(Theme.s(8), math.floor((c / max_count) * max_bar_h)) or Theme.s(4)
+        local bar_h = (max_count > 0 and c > 0) and math.max(Theme.s(8), math.floor((c / max_count) * max_bar_h)) or Theme.s(3)
         local by = base_y - bar_h
         Canvas.roundedRect(bb, bx, by, bar_w, bar_h, c > 0 and pal.chart_bar or pal.chart_empty, Theme.s(3))
         if c > 0 then
-            Canvas.centerText(bb, tostring(c), cx, by - Theme.s(18), col_w, Theme.s(18), Theme.face("tiny"), pal.ink, { bold = true })
+            Canvas.centerText(bb, tostring(c), cx, by - Theme.s(19), col_w, Theme.s(18), Theme.face("tiny"), pal.ink, { bold = true })
         end
         local lbl = tostring(entry.title or ""):sub(1, 3)
-        Canvas.centerText(bb, lbl, cx, base_y + Theme.s(4), col_w, Theme.s(20), Theme.face("tiny"), pal.muted)
+        Canvas.centerText(bb, lbl, cx, base_y + Theme.s(5), col_w, Theme.s(20), Theme.face("tiny"), c > 0 and pal.ink or pal.muted, { bold = c > 0 })
     end
 end
 
@@ -488,14 +609,26 @@ function Pages.drawProfile(hub, bb, x, y, w, h, pal, m)
     local inner_w = w - pad * 2 - Theme.s(12)
     local px = x + pad
 
-    local total_h = Theme.s(106) + m.gap_md + Theme.s(154) + m.gap_md + Theme.s(84) + m.gap_md
-    if stats and stats.reading_rhythm and stats.reading_rhythm ~= "" then
-        total_h = total_h + Theme.s(44) + m.gap_md
-    end
-    if stats and type(stats.month_reads) == "table" and #stats.month_reads > 0 then
+    local has_secondary = stats and (stats.ratings_count ~= nil or stats.reviews_count ~= nil)
+    local genres = (stats and type(stats.most_read_genres) == "table") and stats.most_read_genres or {}
+    local has_rhythm = stats and stats.reading_rhythm and stats.reading_rhythm ~= ""
+    local has_months = stats and type(stats.month_reads) == "table" and #stats.month_reads > 0
+    local show_genres = math.min(3, #genres)
+
+    local user_h = Theme.s(86)
+    local goal_h = Theme.s(146) + (has_rhythm and Theme.s(22) or 0)
+    local metrics_h = has_secondary and Theme.s(132) or Theme.s(74)
+    local genre_row_h = Theme.s(38)
+    local genres_h = show_genres > 0 and (Theme.s(28) + m.gap_xs + show_genres * genre_row_h) or 0
+
+    local total_h = m.gap_xs + user_h + m.gap_md + goal_h + m.gap_md + metrics_h + m.gap_lg
+    if has_months then
         total_h = total_h + Theme.s(26) + m.gap_xs + m.chart_h + m.gap_lg
     end
-    total_h = total_h + Theme.s(24)
+    if show_genres > 0 then
+        total_h = total_h + genres_h + m.gap_lg
+    end
+    total_h = total_h + Theme.s(18)
 
     local skey = hub:scrollKey()
     local info = Scroll.compute(total_h, h, Theme.s(64))
@@ -506,57 +639,70 @@ function Pages.drawProfile(hub, bb, x, y, w, h, pal, m)
     hub:setScroll(skey, cur_scroll)
     Scroll.setBounds(hub, x, y, w, h, Theme.s(64))
 
-    local cy = y + m.gap_sm - cur_scroll
+    local cy = y + m.gap_xs - cur_scroll
 
-    local user_h = Theme.s(98)
+    -- Editorial header without heavy outer box
     if cy + user_h > y and cy < y + h then
-        Canvas.box(bb, px, cy, inner_w, user_h, { background = pal.bg, border_color = pal.border, border_size = 1, radius = m.radius })
-        local av_sz = m.avatar_sz
+        local av_sz = Theme.s(68)
         local display_name = user.name or user.username or _("Connected")
-        Canvas.avatar(bb, hub.avatar_path, display_name, px + m.gap_md, cy + math.floor((user_h - av_sz) / 2), av_sz, pal)
-        local tx = px + m.gap_md + av_sz + m.gap_md
-        local tw = math.max(Theme.s(80), px + inner_w - tx - m.gap_md)
-        Canvas.vcenterText(bb, display_name, tx, cy + Theme.s(14), tw, Theme.s(26), Theme.face("heading"), pal.ink, { bold = true })
+        Canvas.avatar(bb, hub.avatar_path, display_name, px, cy + math.floor((user_h - Theme.s(8) - av_sz) / 2), av_sz, pal)
+        local tx = px + av_sz + m.gap_md
+        local tw = math.max(Theme.s(80), px + inner_w - tx)
+        local ty = cy + Theme.s(8)
+        Canvas.vcenterText(bb, display_name, tx, ty, tw, Theme.s(28), Theme.face("title"), pal.ink, { bold = true })
+        ty = ty + Theme.s(28)
         if user.username and user.username ~= "" then
-            Canvas.vcenterText(bb, "@" .. tostring(user.username), tx, cy + Theme.s(40), tw, Theme.s(20), Theme.face("small"), pal.muted)
+            Canvas.vcenterText(bb, "@" .. tostring(user.username), tx, ty, tw, Theme.s(21), Theme.face("small"), pal.ink)
+            ty = ty + Theme.s(21)
         end
         if type(user.bio) == "string" and user.bio ~= "" then
-            Canvas.vcenterText(bb, user.bio, tx, cy + Theme.s(62), tw, Theme.s(20), Theme.face("tiny"), pal.muted)
+            Canvas.vcenterText(bb, user.bio, tx, ty, tw, Theme.s(20), Theme.face("tiny"), pal.muted)
         end
+        Canvas.divider(bb, px, cy + user_h - 1, inner_w, pal.soft, 1)
     end
     cy = cy + user_h + m.gap_md
 
-    local goal_h = Theme.s(148)
+    -- Annual Reading Goal card with strong visual hierarchy
     if cy + goal_h > y and cy < y + h then
         Canvas.box(bb, px, cy, inner_w, goal_h, { background = pal.bg, border_color = pal.border_strong, border_size = 2, radius = m.radius })
         local year = (stats and stats.year) or os.date("%Y")
-        Canvas.vcenterText(bb, _("Annual Reading Goal") .. " • " .. tostring(year), px + m.pad, cy + Theme.s(10), inner_w - m.pad * 2, Theme.s(24), Theme.face("small"), pal.ink, { bold = true })
+        local g_pad = m.pad
+        local g_inner = inner_w - g_pad * 2
 
         if stats and stats.goal_pct ~= nil then
+            local pct_num = math.floor((tonumber(stats.goal_pct) or 0) + 0.5)
             local pct = math.max(0, math.min(1, (tonumber(stats.goal_pct) or 0) / 100))
-            local pct_str = tostring(math.floor((tonumber(stats.goal_pct) or 0) + 0.5)) .. "%"
-            Canvas.vcenterText(bb, pct_str, px + m.pad, cy + Theme.s(40), Theme.s(100), Theme.s(42), Theme.face("title"), pal.is_color and pal.accent or pal.ink, { bold = true })
-            local rtx = px + m.pad + Theme.s(96)
-            local rtw = math.max(Theme.s(80), px + inner_w - rtx - m.pad)
-            Canvas.vcenterText(bb, tostring(stats.goal_books or ""), rtx, cy + Theme.s(40), rtw, Theme.s(22), Theme.face("small"), pal.ink, { bold = true })
+            local pct_str = tostring(pct_num) .. "%"
+            local pct_w = math.max(Theme.s(74), Canvas.textSize(pct_str, Theme.face("title"), 120, true).w + Theme.s(6))
+            Canvas.vcenterText(bb, _("Annual Reading Goal") .. " • " .. tostring(year), px + g_pad, cy + Theme.s(12), g_inner - pct_w, Theme.s(24), Theme.face("small"), pal.ink, { bold = true })
+            Canvas.vcenterText(bb, pct_str, px + g_pad + g_inner - pct_w, cy + Theme.s(10), pct_w, Theme.s(30), Theme.face("title"), pal.is_color and pal.accent or pal.ink, { bold = true })
+
+            Canvas.vcenterText(bb, tostring(stats.goal_books or ""), px + g_pad, cy + Theme.s(42), g_inner, Theme.s(24), Theme.face("body"), pal.ink, { bold = true })
             local pages_line = (stats.goal_read_pages and stats.goal_total_pages)
                 and (tostring(stats.goal_read_pages) .. " / " .. tostring(stats.goal_total_pages))
                 or tostring(stats.goal_read_pages or "")
-            Canvas.vcenterText(bb, pages_line, rtx, cy + Theme.s(62), rtw, Theme.s(20), Theme.face("tiny"), pal.muted)
-            Canvas.progressBar(bb, px + m.pad, cy + Theme.s(92), inner_w - m.pad * 2, m.bar_h_lg, pct, pal.track, pal.fill)
+            if pages_line ~= "" then
+                Canvas.vcenterText(bb, pages_line, px + g_pad, cy + Theme.s(66), g_inner, Theme.s(20), Theme.face("small"), pal.ink)
+            end
+            Canvas.progressBar(bb, px + g_pad, cy + Theme.s(92), g_inner, Theme.s(14), pct, pal.track, pal.fill)
+
             local pace = {}
             if stats.goal_current_pace then pace[#pace + 1] = tostring(stats.goal_current_pace) end
             if stats.goal_ideal_pace then pace[#pace + 1] = tostring(stats.goal_ideal_pace) end
             if #pace > 0 then
-                Canvas.vcenterText(bb, table.concat(pace, "  •  "), px + m.pad, cy + Theme.s(112), inner_w - m.pad * 2, Theme.s(22), Theme.face("tiny"), pal.muted)
+                Canvas.vcenterText(bb, table.concat(pace, "  •  "), px + g_pad, cy + Theme.s(114), g_inner, Theme.s(20), Theme.face("tiny"), pal.ink)
+            end
+            if has_rhythm then
+                Canvas.vcenterText(bb, _("Reading rhythm") .. ": " .. tostring(stats.reading_rhythm), px + g_pad, cy + Theme.s(136), g_inner, Theme.s(20), Theme.face("tiny"), pal.ink)
             end
         else
+            Canvas.vcenterText(bb, _("Annual Reading Goal") .. " • " .. tostring(year), px + g_pad, cy + Theme.s(12), g_inner, Theme.s(24), Theme.face("small"), pal.ink, { bold = true })
             local msg = hub.profile_offline and _("Offline. Connect to load reading stats.") or _("No goal data available yet.")
-            Canvas.vcenterText(bb, msg, px + m.pad, cy + Theme.s(58), inner_w - m.pad * 2, Theme.s(28), Theme.face("small"), pal.muted)
+            Canvas.vcenterText(bb, msg, px + g_pad, cy + Theme.s(54), g_inner, Theme.s(28), Theme.face("small"), pal.ink)
             if hub.profile_offline and hub.on_profile_refresh then
                 local bw = Theme.s(140)
-                Canvas.pill(bb, px + m.pad, cy + Theme.s(96), bw, Theme.s(36), _("Try again"), { active = true, pal = pal, face = Theme.face("tiny") })
-                Canvas.hit(hub, px + m.pad, cy + Theme.s(96), bw, Theme.s(36), function()
+                Canvas.pill(bb, px + g_pad, cy + Theme.s(92), bw, Theme.s(36), _("Try again"), { active = true, pal = pal, face = Theme.face("tiny") })
+                Canvas.hit(hub, px + g_pad, cy + Theme.s(92), bw, Theme.s(36), function()
                     hub.on_profile_refresh()
                 end, "retry")
             end
@@ -564,10 +710,11 @@ function Pages.drawProfile(hub, bb, x, y, w, h, pal, m)
     end
     cy = cy + goal_h + m.gap_md
 
-    local metrics_h = Theme.s(78)
+    -- Metrics strip (no heavy outer box; clean dividers)
     if cy + metrics_h > y and cy < y + h then
-        Canvas.box(bb, px, cy, inner_w, metrics_h, { background = pal.bg, border_color = pal.border, border_size = 1, radius = m.radius })
+        Canvas.divider(bb, px, cy, inner_w, pal.soft, 1)
         local col_w = math.floor(inner_w / 3)
+        local row1_h = Theme.s(74)
         local cols = {
             { lbl = _("Pagemeter"), val = (stats and stats.pages_read) or "—" },
             { lbl = _("Daily streak"), val = (stats and stats.streak) and T(_("%1 d"), tostring(stats.streak)) or "—" },
@@ -576,34 +723,70 @@ function Pages.drawProfile(hub, bb, x, y, w, h, pal, m)
         for i, col in ipairs(cols) do
             local cx = px + (i - 1) * col_w
             Canvas.centerText(bb, tostring(col.val), cx + 4, cy + Theme.s(12), col_w - 8, Theme.s(30), Theme.face("heading"), pal.ink, { bold = true })
-            Canvas.centerText(bb, col.lbl, cx + 4, cy + Theme.s(44), col_w - 8, Theme.s(22), Theme.face("tiny"), pal.muted)
+            Canvas.centerText(bb, col.lbl, cx + 4, cy + Theme.s(44), col_w - 8, Theme.s(20), Theme.face("tiny"), pal.ink)
             if i < 3 then
-                Canvas.rect(bb, cx + col_w, cy + Theme.s(16), 1, metrics_h - Theme.s(32), pal.soft)
+                Canvas.rect(bb, cx + col_w, cy + Theme.s(16), 1, row1_h - Theme.s(30), pal.soft)
             end
         end
-    end
-    cy = cy + metrics_h + m.gap_md
-
-    if stats and stats.reading_rhythm and stats.reading_rhythm ~= "" then
-        local rh_h = Theme.s(40)
-        if cy + rh_h > y and cy < y + h then
-            Canvas.pill(bb, px, cy, inner_w, rh_h, _("Reading rhythm") .. ": " .. tostring(stats.reading_rhythm), {
-                active = false,
-                pal = pal,
-                face = Theme.face("small"),
-                radius = m.radius,
-            })
+        if has_secondary then
+            local ry2 = cy + row1_h
+            Canvas.divider(bb, px, ry2, inner_w, pal.soft, 1)
+            local col2_w = math.floor(inner_w / 2)
+            local sec = {
+                { lbl = _("Ratings"), val = stats.ratings_count ~= nil and tostring(stats.ratings_count) or "—" },
+                { lbl = _("Reviews"), val = stats.reviews_count ~= nil and tostring(stats.reviews_count) or "—" },
+            }
+            for i, col in ipairs(sec) do
+                local cx = px + (i - 1) * col2_w
+                Canvas.centerText(bb, col.val, cx + 4, ry2 + Theme.s(8), col2_w - 8, Theme.s(26), Theme.face("heading"), pal.ink, { bold = true })
+                Canvas.centerText(bb, col.lbl, cx + 4, ry2 + Theme.s(34), col2_w - 8, Theme.s(18), Theme.face("tiny"), pal.ink)
+                if i == 1 then
+                    Canvas.rect(bb, cx + col2_w, ry2 + Theme.s(12), 1, Theme.s(36), pal.soft)
+                end
+            end
         end
-        cy = cy + rh_h + m.gap_md
+        Canvas.divider(bb, px, cy + metrics_h - 1, inner_w, pal.soft, 1)
     end
+    cy = cy + metrics_h + m.gap_lg
 
-    if stats and type(stats.month_reads) == "table" and #stats.month_reads > 0 then
+    if has_months then
         if cy + Theme.s(26) > y and cy < y + h then
             Canvas.vcenterText(bb, _("Books read per month"), px, cy, inner_w, Theme.s(26), Theme.face("small"), pal.ink, { bold = true })
         end
         cy = cy + Theme.s(26) + m.gap_xs
         if cy + m.chart_h > y and cy < y + h then
             drawMonthlyChart(bb, stats.month_reads, px, cy, inner_w, m.chart_h, pal, m)
+        end
+        cy = cy + m.chart_h + m.gap_lg
+    end
+
+    if show_genres > 0 then
+        if cy + Theme.s(28) > y and cy < y + h then
+            Canvas.vcenterText(bb, _("Top genres"), px, cy, inner_w, Theme.s(28), Theme.face("small"), pal.ink, { bold = true })
+        end
+        cy = cy + Theme.s(28) + m.gap_xs
+        local max_pct = 0
+        for idx = 1, show_genres do
+            local p = tonumber(genres[idx].percentage) or tonumber(genres[idx].count) or 0
+            if p > max_pct then max_pct = p end
+        end
+        if max_pct <= 0 then max_pct = 1 end
+        for idx = 1, show_genres do
+            local g = genres[idx]
+            if cy + genre_row_h > y and cy < y + h then
+                local meta_parts = {}
+                if g.count ~= nil and tonumber(g.count) then meta_parts[#meta_parts + 1] = tostring(math.floor(tonumber(g.count))) end
+                if g.percentage ~= nil and tonumber(g.percentage) then meta_parts[#meta_parts + 1] = tostring(math.floor(tonumber(g.percentage) + 0.5)) .. "%" end
+                local meta_txt = table.concat(meta_parts, " • ")
+                local meta_w = meta_txt ~= "" and (Canvas.textSize(meta_txt, Theme.face("tiny"), 120, false).w + Theme.s(8)) or 0
+                Canvas.vcenterText(bb, tostring(g.title or ""), px, cy, math.max(Theme.s(80), inner_w - meta_w), Theme.s(22), Theme.face("small"), pal.ink, { bold = true })
+                if meta_txt ~= "" then
+                    Canvas.vcenterText(bb, meta_txt, px + inner_w - meta_w, cy, meta_w, Theme.s(22), Theme.face("tiny"), pal.ink)
+                end
+                local val = tonumber(g.percentage) or tonumber(g.count) or 0
+                Canvas.progressBar(bb, px, cy + Theme.s(24), inner_w, Theme.s(6), math.max(0, math.min(1, val / max_pct)), pal.track, pal.fill)
+            end
+            cy = cy + genre_row_h
         end
     end
 
@@ -699,6 +882,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     local px = x + pad
 
     local title = details.title or book.title or book.book_title or _("Untitled")
+    local subtitle = type(details.subtitle) == "string" and details.subtitle or ""
     local author = details.author or book.author or ""
     local publisher = details.publisher or options.publisher_name or options.publisher or book.publisher
     local pages = tonumber(details.pages or options.pages or book.pages)
@@ -706,20 +890,68 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     local isbn = details.isbn13 or details.isbn10
     local status = data.status or options.status or book.status
     local rating = tonumber(data.rating or options.rating or book.rating) or 0
-    local synopsis = stripHtml(details.about or "")
+    local community = extractCommunityRating(details)
+    local reading_time = extractReadingTime(details, options, pages)
+    local synopsis = extractSynopsis(details)
     local is_long = #synopsis > SYNOPSIS_SHORT
     local shown_syn = (not data.expanded and is_long) and (Canvas.fixUtf8(synopsis:sub(1, SYNOPSIS_SHORT), "") .. "…") or synopsis
-    local syn_lines = synopsis ~= "" and Canvas.wrapLines(shown_syn, inner_w, Theme.face("small"), data.expanded and 20 or 5) or {}
+    local syn_lines = synopsis ~= "" and Canvas.wrapLines(shown_syn, inner_w, Theme.face("small"), data.expanded and 30 or 6) or {}
+    local syn_line_h = Theme.s(22)
     local history = type(data.history) == "table" and data.history or {}
     data.revealed_spoilers = data.revealed_spoilers or {}
 
-    local primary_exists = (data.can_link and hub.on_detail_link) or (data.is_linked and hub.on_detail_sync)
-    local total_h = m.detail_cover_h + m.gap_md + Theme.s(44) + m.gap_md
-    if primary_exists then total_h = total_h + Theme.s(46) + m.gap_md end
-    if #syn_lines > 0 then
-        total_h = total_h + Theme.s(26) + (#syn_lines * Theme.s(21)) + (is_long and Theme.s(36) or 0) + m.gap_md
+    local act_row = {
+        { id = "detail:status", label = _("Status"), icon = "status", cb = hub.on_detail_status },
+        { id = "detail:rate", label = _("Rate"), icon = "star", cb = hub.on_detail_rate },
+    }
+    if data.is_linked then
+        act_row[#act_row + 1] = { id = "detail:comment", label = _("Comment"), icon = "comment", cb = hub.on_detail_comment }
     end
-    total_h = total_h + Theme.s(26) + math.max(1, #history) * Theme.s(74) + m.gap_lg
+    act_row[#act_row + 1] = {
+        id = "detail:download",
+        label = _("Download"),
+        icon = "download",
+        dimmed = not data.zlibrary_enabled,
+        cb = hub.on_detail_download,
+    }
+    local two_rows = #act_row == 4 and inner_w < Theme.s(460)
+    local act_row_h = two_rows and (Theme.s(42) * 2 + m.gap_sm) or Theme.s(42)
+
+    local primary_exists = (data.can_link and hub.on_detail_link) or (data.is_linked and hub.on_detail_sync)
+    local rating_card_h = 0
+    if community then
+        local rows_h = math.min(5, #community.items) * Theme.s(18) + Theme.s(20)
+        rating_card_h = math.max(Theme.s(98), rows_h)
+    end
+
+    local meta = {}
+    if pages and pages > 0 then meta[#meta + 1] = T(_("%1 pages"), tostring(math.floor(pages))) end
+    if year and tostring(year) ~= "" then meta[#meta + 1] = tostring(year) end
+    local cw, ch = m.detail_cover_w, m.detail_cover_h
+    local tx_hdr = px + cw + m.gap_md
+    local tw_hdr = math.max(Theme.s(80), px + inner_w - tx_hdr)
+    local title_lines = Canvas.wrapLines(title, tw_hdr, Theme.face("heading"), 3, true)
+    local header_text_h = math.max(1, #title_lines) * Theme.s(25)
+    if subtitle ~= "" and subtitle ~= title then header_text_h = header_text_h + Theme.s(19) end
+    if author ~= "" then header_text_h = header_text_h + Theme.s(24) end
+    if #meta > 0 then header_text_h = header_text_h + Theme.s(21) end
+    if publisher and tostring(publisher) ~= "" then header_text_h = header_text_h + Theme.s(19) end
+    if isbn and tostring(isbn) ~= "" then header_text_h = header_text_h + Theme.s(19) end
+    if reading_time then header_text_h = header_text_h + Theme.s(19) end
+    if status and status ~= "" and status ~= "none" then header_text_h = header_text_h + Theme.s(33) end
+    if rating > 0 then header_text_h = header_text_h + Theme.s(22) end
+    if data.progress_pct ~= nil then
+        header_text_h = header_text_h + m.bar_h + Theme.s(6) + (data.progress_text and Theme.s(18) or 0)
+    end
+    local header_h = math.max(ch, header_text_h)
+
+    local total_h = m.gap_sm + header_h + m.gap_md + act_row_h + m.gap_sm
+    if primary_exists then total_h = total_h + Theme.s(46) + m.gap_md end
+    if community then total_h = total_h + rating_card_h + m.gap_md end
+    if #syn_lines > 0 then
+        total_h = total_h + Theme.s(28) + (#syn_lines * syn_line_h) + (is_long and Theme.s(36) or 0) + m.gap_md
+    end
+    total_h = total_h + Theme.s(28) + math.max(1, #history) * Theme.s(74) + m.gap_lg
 
     local skey = hub:scrollKey()
     local info = Scroll.compute(total_h, h, Theme.s(64))
@@ -732,45 +964,49 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
 
     local cy = y + m.gap_sm - cur_scroll
 
-    if cy + m.detail_cover_h > y and cy < y + h then
-        local cw, ch = m.detail_cover_w, m.detail_cover_h
+    if cy + header_h > y and cy < y + h then
         Canvas.cover(bb, data.cover_path, data.cover_image, title, px, cy, cw, ch, pal, { radius = Theme.s(6) })
-        local tx = px + cw + m.gap_md
-        local tw = math.max(Theme.s(80), px + inner_w - tx)
+        local tx = tx_hdr
+        local tw = tw_hdr
         local ty = cy
-        ty = ty + Canvas.textBox(bb, title, tx, ty, tw, 2, Theme.s(24), Theme.face("heading"), pal.ink, { bold = true })
-        if author ~= "" then
-            Canvas.vcenterText(bb, author, tx, ty + Theme.s(2), tw, Theme.s(20), Theme.face("small"), pal.muted)
-            ty = ty + Theme.s(22)
+        ty = ty + Canvas.textBox(bb, title, tx, ty, tw, 3, Theme.s(25), Theme.face("heading"), pal.ink, { bold = true })
+        if subtitle ~= "" and subtitle ~= title then
+            Canvas.vcenterText(bb, subtitle, tx, ty, tw, Theme.s(18), Theme.face("tiny"), pal.muted)
+            ty = ty + Theme.s(19)
         end
-        local meta = {}
-        if pages and pages > 0 then meta[#meta + 1] = T(_("%1 pages"), tostring(math.floor(pages))) end
-        if year and tostring(year) ~= "" then meta[#meta + 1] = tostring(year) end
+        if author ~= "" then
+            Canvas.vcenterText(bb, author, tx, ty + Theme.s(2), tw, Theme.s(21), Theme.face("small"), pal.ink)
+            ty = ty + Theme.s(24)
+        end
         if #meta > 0 then
-            Canvas.vcenterText(bb, table.concat(meta, " • "), tx, ty + Theme.s(2), tw, Theme.s(18), Theme.face("tiny"), pal.muted)
-            ty = ty + Theme.s(20)
+            Canvas.vcenterText(bb, table.concat(meta, " • "), tx, ty, tw, Theme.s(20), Theme.face("small"), pal.ink)
+            ty = ty + Theme.s(21)
         end
         if publisher and tostring(publisher) ~= "" then
-            Canvas.vcenterText(bb, T(_("Publisher: %1"), tostring(publisher)), tx, ty, tw, Theme.s(18), Theme.face("tiny"), pal.muted)
-            ty = ty + Theme.s(18)
+            Canvas.vcenterText(bb, T(_("Publisher: %1"), tostring(publisher)), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.muted)
+            ty = ty + Theme.s(19)
         end
         if isbn and tostring(isbn) ~= "" then
-            Canvas.vcenterText(bb, T(_("ISBN: %1"), tostring(isbn)), tx, ty, tw, Theme.s(18), Theme.face("tiny"), pal.muted)
-            ty = ty + Theme.s(18)
+            Canvas.vcenterText(bb, T(_("ISBN: %1"), tostring(isbn)), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.muted)
+            ty = ty + Theme.s(19)
+        end
+        if reading_time then
+            Canvas.vcenterText(bb, T(_("Reading time: %1"), reading_time.value), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.muted)
+            ty = ty + Theme.s(19)
         end
         if status and status ~= "" and status ~= "none" then
             local lbl = hub.status_label_fn and hub.status_label_fn(status) or status
             local bw = math.min(tw, Canvas.pillWidth(lbl, { face = Theme.face("tiny"), bold = true }))
             local st = Theme.statusStyle(status, pal)
-            Canvas.pill(bb, tx, ty + Theme.s(4), bw, Theme.s(22), lbl, {
+            Canvas.pill(bb, tx, ty + Theme.s(5), bw, Theme.s(24), lbl, {
                 pal = pal,
                 bg = st.bg,
                 fg = st.fg,
                 border = st.border,
                 face = Theme.face("tiny"),
-                radius = Theme.s(11),
+                radius = Theme.s(12),
             })
-            ty = ty + Theme.s(30)
+            ty = ty + Theme.s(33)
         end
         if rating > 0 then
             Canvas.vcenterText(bb, Canvas.starsText(rating), tx, ty, tw, Theme.s(20), Theme.face("small"), pal.star)
@@ -783,28 +1019,45 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
             end
         end
     end
-    cy = cy + m.detail_cover_h + m.gap_md
+    cy = cy + header_h + m.gap_md
 
-    local act_row = {
-        { id = "detail:status", label = _("Status"), icon = "status", cb = hub.on_detail_status },
-        { id = "detail:rate", label = _("Rate"), icon = "star", cb = hub.on_detail_rate },
-    }
-    if data.is_linked then
-        act_row[#act_row + 1] = { id = "detail:comment", label = _("Comment"), icon = "comment", cb = hub.on_detail_comment }
-    end
     local ah = Theme.s(42)
-    if cy + ah > y and cy < y + h then
-        local gap = m.gap_sm
-        local aw = math.floor((inner_w - gap * (#act_row - 1)) / #act_row)
-        for i, act in ipairs(act_row) do
-            local ax = px + (i - 1) * (aw + gap)
-            Canvas.pill(bb, ax, cy, aw, ah, act.label, { active = false, pal = pal, icon = act.icon, face = Theme.face("small") })
-            Canvas.hit(hub, ax, cy, aw, ah, function()
-                if act.cb then act.cb(book) end
-            end, act.id)
+    local gap = m.gap_sm
+    local function drawActionPill(act, ax, ay, aw)
+        local pill_opts = { active = false, pal = pal, icon = act.icon, face = Theme.face("small") }
+        if act.dimmed then
+            pill_opts.bg = pal.surface_alt
+            pill_opts.fg = pal.muted
+            pill_opts.border = pal.soft
+            pill_opts.bold = false
         end
+        Canvas.pill(bb, ax, ay, aw, ah, act.label, pill_opts)
+        Canvas.hit(hub, ax, ay, aw, ah, function()
+            if act.cb then act.cb(book) end
+        end, act.id)
     end
-    cy = cy + ah + m.gap_sm
+    if two_rows then
+        local aw = math.floor((inner_w - gap) / 2)
+        for i, act in ipairs(act_row) do
+            local row_idx = math.floor((i - 1) / 2)
+            local col_idx = (i - 1) % 2
+            local ax = px + col_idx * (aw + gap)
+            local ay = cy + row_idx * (ah + gap)
+            if ay + ah > y and ay < y + h then
+                drawActionPill(act, ax, ay, aw)
+            end
+        end
+        cy = cy + (ah * 2 + gap) + m.gap_sm
+    else
+        if cy + ah > y and cy < y + h then
+            local aw = math.floor((inner_w - gap * (#act_row - 1)) / #act_row)
+            for i, act in ipairs(act_row) do
+                local ax = px + (i - 1) * (aw + gap)
+                drawActionPill(act, ax, cy, aw)
+            end
+        end
+        cy = cy + ah + m.gap_sm
+    end
 
     if primary_exists then
         local ph = Theme.s(46)
@@ -825,16 +1078,70 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         cy = cy + m.gap_xs
     end
 
-    if #syn_lines > 0 then
-        if cy + Theme.s(26) > y and cy < y + h then
-            Canvas.vcenterText(bb, _("Synopsis"), px, cy, inner_w, Theme.s(26), Theme.face("small"), pal.ink, { bold = true })
-        end
-        cy = cy + Theme.s(26)
-        for _i, line in ipairs(syn_lines) do
-            if cy + Theme.s(21) > y and cy < y + h then
-                Canvas.vcenterText(bb, line, px, cy, inner_w, Theme.s(21), Theme.face("small"), pal.ink)
+    if community then
+        if cy + rating_card_h > y and cy < y + h then
+            Canvas.box(bb, px, cy, inner_w, rating_card_h, {
+                background = pal.bg,
+                border_color = pal.border,
+                border_size = 1,
+                radius = m.radius,
+            })
+            local has_bars = #community.items > 0
+            local left_w = has_bars and math.min(Theme.s(164), math.floor(inner_w * 0.36)) or (inner_w - m.pad * 2)
+            local lx = px + m.gap_sm
+            local avg_str = (community.average and community.average > 0) and string.format("%.1f", community.average) or "—"
+            if has_bars then
+                local content_top = cy + math.floor((rating_card_h - Theme.s(76)) / 2)
+                Canvas.centerText(bb, avg_str, lx, content_top, left_w, Theme.s(36), Theme.face("title"), pal.ink, { bold = true })
+                if community.average and community.average > 0 then
+                    Canvas.centerText(bb, Canvas.starsText(community.average), lx, content_top + Theme.s(34), left_w, Theme.s(20), Theme.face("small"), pal.star)
+                end
+                if community.total_label ~= "" then
+                    Canvas.centerText(bb, community.total_label, lx, content_top + Theme.s(54), left_w, Theme.s(20), Theme.face("tiny"), pal.muted)
+                end
+                Canvas.rect(bb, px + left_w + m.gap_sm, cy + Theme.s(12), 1, rating_card_h - Theme.s(24), pal.soft)
+
+                local bx = px + left_w + m.gap_sm + m.gap_md
+                local bw_total = math.max(Theme.s(80), px + inner_w - bx - m.gap_md)
+                local label_w = Theme.s(34)
+                local pct_w = Theme.s(42)
+                local bar_w = math.max(Theme.s(40), bw_total - label_w - pct_w - Theme.s(8))
+                local bar_row_h = Theme.s(18)
+                local count_bars = math.min(5, #community.items)
+                local by_start = cy + math.floor((rating_card_h - count_bars * bar_row_h) / 2)
+                for idx = 1, count_bars do
+                    local entry = community.items[idx]
+                    local ry = by_start + (idx - 1) * bar_row_h
+                    Canvas.vcenterText(bb, entry.label .. " ★", bx, ry, label_w, bar_row_h, Theme.face("tiny"), pal.ink, { bold = true })
+                    Canvas.progressBar(bb, bx + label_w + Theme.s(2), ry + math.floor((bar_row_h - Theme.s(7)) / 2), bar_w, Theme.s(7), entry.percentage / 100, pal.track, pal.fill)
+                    local ptxt = tostring(math.floor(entry.percentage + 0.5)) .. "%"
+                    local pw = Canvas.textSize(ptxt, Theme.face("tiny"), pct_w, false).w
+                    Canvas.vcenterText(bb, ptxt, bx + bw_total - pw, ry, pct_w, bar_row_h, Theme.face("tiny"), pal.muted)
+                end
+            else
+                Canvas.vcenterText(bb, avg_str, lx + m.gap_xs, cy + Theme.s(10), Theme.s(64), Theme.s(38), Theme.face("title"), pal.ink, { bold = true })
+                local rtx = lx + Theme.s(70)
+                local rtw = math.max(Theme.s(80), inner_w - Theme.s(90))
+                if community.average and community.average > 0 then
+                    Canvas.vcenterText(bb, Canvas.starsText(community.average), rtx, cy + Theme.s(14), rtw, Theme.s(22), Theme.face("small"), pal.star)
+                end
+                local sub = community.total_label ~= "" and community.total_label or _("Community rating")
+                Canvas.vcenterText(bb, sub, rtx, cy + Theme.s(38), rtw, Theme.s(20), Theme.face("tiny"), pal.muted)
             end
-            cy = cy + Theme.s(21)
+        end
+        cy = cy + rating_card_h + m.gap_md
+    end
+
+    if #syn_lines > 0 then
+        if cy + Theme.s(28) > y and cy < y + h then
+            Canvas.vcenterText(bb, _("Synopsis"), px, cy, inner_w, Theme.s(28), Theme.face("small"), pal.ink, { bold = true })
+        end
+        cy = cy + Theme.s(28)
+        for _i, line in ipairs(syn_lines) do
+            if cy + syn_line_h > y and cy < y + h then
+                Canvas.vcenterText(bb, line, px, cy, inner_w, syn_line_h, Theme.face("small"), pal.ink)
+            end
+            cy = cy + syn_line_h
         end
         if is_long then
             local th = Theme.s(30)
@@ -851,10 +1158,10 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         cy = cy + m.gap_md
     end
 
-    if cy + Theme.s(26) > y and cy < y + h then
-        Canvas.vcenterText(bb, _("Recent history"), px, cy, inner_w, Theme.s(26), Theme.face("small"), pal.ink, { bold = true })
+    if cy + Theme.s(28) > y and cy < y + h then
+        Canvas.vcenterText(bb, _("Recent history"), px, cy, inner_w, Theme.s(28), Theme.face("small"), pal.ink, { bold = true })
     end
-    cy = cy + Theme.s(26) + m.gap_xs
+    cy = cy + Theme.s(28) + m.gap_xs
 
     if #history == 0 then
         if cy + Theme.s(28) > y and cy < y + h then

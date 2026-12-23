@@ -249,7 +249,7 @@ function Theme.metrics()
     local card_w = math.floor(math.min(sw * 0.90, s(520)))
     local thumb_w = s(52)
     local thumb_h = math.floor(thumb_w * 1.48)
-    local detail_cover_w = s(112)
+    local detail_cover_w = s(126)
     local detail_cover_h = math.floor(detail_cover_w * 1.48)
     return {
         screen_w = sw,

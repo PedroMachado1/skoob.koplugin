@@ -495,17 +495,19 @@ end
 
 function Canvas.avatar(bb, path, name, x, y, size, pal)
     pal = pal or Theme.palette()
-    local r = math.floor(size / 2)
+    local sz = math.floor(size)
+    local ix, iy = math.floor(x), math.floor(y)
+    local r = math.floor(sz / 2)
     local painted = false
     if type(path) == "string" and path ~= "" then
-        local key = "avatar:" .. path .. ":" .. tostring(math.floor(size))
+        local key = "avatar:" .. path .. ":" .. tostring(sz)
         local img = cover_cache[key]
         if img == nil then
             local ok, created = pcall(function()
                 return ImageWidget:new({
                     file = path,
-                    width = math.floor(size),
-                    height = math.floor(size),
+                    width = sz,
+                    height = sz,
                     scale_factor = 0,
                     original_in_nightmode = true,
                     is_icon = false,
@@ -520,19 +522,36 @@ function Canvas.avatar(bb, path, name, x, y, size, pal)
             touchCoverKey(key)
         end
         if img and type(img.paintTo) == "function" then
-            painted = pcall(function() img:paintTo(bb, math.floor(x), math.floor(y)) end)
+            Canvas.rect(bb, ix, iy, sz, sz, pal.bg)
+            painted = pcall(function() img:paintTo(bb, ix, iy) end)
         end
     end
     if not painted then
-        Canvas.box(bb, x, y, size, size, {
+        Canvas.box(bb, ix, iy, sz, sz, {
             background = pal.button_bg,
             border = false,
             radius = r,
         })
         local initial = (utf8Chars(tostring(name or "S"))[1] or "S"):upper()
-        Canvas.centerText(bb, initial, x, y, size, size, Theme.face("title"), pal.button_text, { bold = true })
+        Canvas.centerText(bb, initial, ix, iy, sz, sz, Theme.face("title"), pal.button_text, { bold = true })
     else
-        Canvas.box(bb, x, y, size, size, {
+        -- Clip the four square corners outside the circle using background scanlines
+        local rf = sz / 2
+        for row = 0, sz - 1 do
+            local dy = (row + 0.5) - rf
+            local inside_sq = rf * rf - dy * dy
+            local half_w = inside_sq > 0 and math.sqrt(inside_sq) or 0
+            local left_cut = math.floor(rf - half_w + 0.5)
+            local right_x = ix + math.floor(rf + half_w + 0.5)
+            local right_cut = (ix + sz) - right_x
+            if left_cut > 0 then
+                Canvas.rect(bb, ix, iy + row, left_cut, 1, pal.bg)
+            end
+            if right_cut > 0 then
+                Canvas.rect(bb, right_x, iy + row, right_cut, 1, pal.bg)
+            end
+        end
+        Canvas.box(bb, ix, iy, sz, sz, {
             background = nil,
             border_color = pal.border,
             border_size = 2,

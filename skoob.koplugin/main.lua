@@ -17,6 +17,7 @@ local LinkLogin = require("skoob_link_login")
 local Settings = require("skoob_settings")
 local SkoobHub = require("skoob_hub")
 local SkoobPopup = require("skoob_popup")
+local SkoobZlib = require("skoob_zlibrary")
 local Sync = require("skoob_sync")
 
 local _ = I18n._
@@ -499,6 +500,28 @@ function Skoob:refreshStats(force)
         if type(stats_data.month_reads) == "table" and type(stats_data.month_reads.items) == "table" then
             next_cache.month_reads = stats_data.month_reads.items
         end
+        if type(stats_data.ratings) == "table" and stats_data.ratings.first_value ~= nil then
+            next_cache.ratings_count = tonumber(stats_data.ratings.first_value) or stats_data.ratings.first_value
+        end
+        if type(stats_data.reviews) == "table" and stats_data.reviews.first_value ~= nil then
+            next_cache.reviews_count = tonumber(stats_data.reviews.first_value) or stats_data.reviews.first_value
+        end
+        local genres = {}
+        if type(stats_data.most_read_genres) == "table" and type(stats_data.most_read_genres.items) == "table" then
+            for _i, entry in ipairs(stats_data.most_read_genres.items) do
+                if type(entry) == "table" and #genres < 3 then
+                    local gtitle = entry.title or entry.name
+                    if type(gtitle) == "string" and gtitle ~= "" then
+                        genres[#genres + 1] = {
+                            title = gtitle,
+                            count = tonumber(entry.count),
+                            percentage = tonumber(entry.percentage),
+                        }
+                    end
+                end
+            end
+        end
+        next_cache.most_read_genres = genres
     end
 
     if type(goal_data) == "table" and type(goal_data.reading_goal) == "table" then
@@ -597,7 +620,35 @@ function Skoob:buildSettingsRows(on_change)
                 if on_change then on_change() end
             end,
         },
+        {
+            key = "zlibrary_enabled",
+            kind = "toggle",
+            label = _("Z-Library integration"),
+            value_bool = self.settings:isEnabled("zlibrary_enabled", false),
+            on_tap = function()
+                local currently_on = self.settings:isEnabled("zlibrary_enabled", false)
+                if not currently_on and not SkoobZlib.isInstalled(self.ui) then
+                    self:notify(_("Z-Library plugin not detected. Install and enable zlibrary.koplugin first."), 4)
+                    return
+                end
+                self.settings:set("zlibrary_enabled", not currently_on)
+                if on_change then on_change() end
+            end,
+        },
     }
+    if self.settings:isEnabled("zlibrary_enabled", false) then
+        local zmode = self.settings:zlibraryMode()
+        rows[#rows + 1] = {
+            key = "zlibrary_mode",
+            kind = "choice",
+            label = _("Z-Library action"),
+            value_label = zmode == "download" and _("Auto-download") or _("Search results"),
+            on_tap = function()
+                self.settings:setZlibraryMode(zmode == "search" and "download" or "search")
+                if on_change then on_change() end
+            end,
+        }
+    end
     if self.settings:isConnected() then
         rows[#rows + 1] = {
             key = "disconnect",
@@ -999,7 +1050,7 @@ function Skoob:refreshHubProfile(force)
     local stats = self.settings:statsCache()
     local offline = not self:isOnline()
 
-    if not offline and (force or stats == nil or stats.month_reads == nil) then
+    if not offline and (force or stats == nil or stats.month_reads == nil or stats.most_read_genres == nil) then
         stats = Dialogs.withLoading(_("Loading profile…"), function()
             if force or user.photo_filename == nil then
                 local me = self.api:getMe()
@@ -1862,6 +1913,7 @@ function Skoob:showBookDetail(book, opts)
         progress_text = progress_text,
         is_linked = is_linked,
         can_link = self.digest ~= nil and not is_linked,
+        zlibrary_enabled = self.settings:isEnabled("zlibrary_enabled", false),
         expanded = false,
         revealed_spoilers = {},
     }
@@ -1912,6 +1964,9 @@ function Skoob:showBookDetail(book, opts)
                 end
             end)
         end
+        hub.on_detail_download = function(target_book)
+            self:downloadBookViaZlibrary(target_book or book, details)
+        end
         hub.on_detail_sync = function()
             self:syncCurrentBook({ force = true })
             local ob = self.settings:outbox()
@@ -1957,6 +2012,74 @@ function Skoob:showBookDetail(book, opts)
         })
         attachDetailCallbacks(hub)
     end
+end
+
+function Skoob:downloadBookViaZlibrary(book, details)
+    if not self.settings:isEnabled("zlibrary_enabled", false) then
+        if not SkoobZlib.isInstalled(self.ui) then
+            self:notify(_("Z-Library plugin not detected. Install and enable zlibrary.koplugin first."), 4)
+            return { ok = false, reason = "not_installed" }
+        end
+        UIManager:show(ConfirmBox:new({
+            text = _("Z-Library integration is disabled. Enable it now?"),
+            ok_text = _("Enable"),
+            cancel_text = _("Cancel"),
+            ok_callback = function()
+                self.settings:set("zlibrary_enabled", true)
+                if self.active_hub then
+                    local top = self.active_hub:currentPage()
+                    if top and top.name == "book_detail" and type(top.data) == "table" then
+                        top.data.zlibrary_enabled = true
+                    end
+                    self.active_hub:update({
+                        settings_rows = self:buildSettingsRows(),
+                    })
+                end
+                self:notify(_("Z-Library integration enabled."), 2)
+            end,
+        }))
+        return { ok = false, reason = "disabled" }
+    end
+
+    local res = SkoobZlib.searchAndAct(self.ui, book, details, {
+        mode = self.settings:zlibraryMode(),
+        offline = not self:isOnline(),
+        notify = function(reason)
+            if reason == "auth_required" then
+                self:notify(_("Sign in to Z-Library to search and download books."), 3)
+            end
+        end,
+        with_loading = function(fn)
+            return Dialogs.withLoading(_("Searching Z-Library…"), fn)
+        end,
+    })
+
+    if res.ok or res.reason == "auth_required" then
+        return res
+    end
+
+    if res.reason == "not_installed" then
+        self:notify(_("Z-Library plugin not detected. Install and enable zlibrary.koplugin first."), 4)
+    elseif res.reason == "offline" then
+        self:notify(_("Connect to the internet to search on Z-Library."), 3)
+    elseif res.reason == "empty_query" then
+        self:notify(_("Book has no title or ISBN to search on Z-Library."), 3)
+    elseif res.reason == "no_results" then
+        local fallback = res.fallback_query or ""
+        UIManager:show(ConfirmBox:new({
+            text = _("No results found on Z-Library. Open manual search?"),
+            ok_text = _("Search"),
+            cancel_text = _("Cancel"),
+            ok_callback = function()
+                if not SkoobZlib.openManualSearch(self.ui, fallback) then
+                    self:notify(_("Could not open Z-Library search."), 3)
+                end
+            end,
+        }))
+    else
+        self:notify(T(_("Z-Library search failed (%1)."), tostring(res.error or _("error"))), 4)
+    end
+    return res
 end
 
 function Skoob:showStatusDialog(target, after_fn)
@@ -2298,9 +2421,7 @@ function Skoob:settingsMenuItem()
         }
     end
 
-    return {
-        text = _("Settings"),
-        sub_item_table = {
+    local sub_items = {
             {
                 text = _("Progress format"),
                 sub_item_table = {
@@ -2370,7 +2491,50 @@ function Skoob:settingsMenuItem()
                 text = _("Sync interval"),
                 sub_item_table = interval_items,
             },
-        },
+            {
+                text = _("Z-Library integration"),
+                checked_func = function()
+                    return self.settings:isEnabled("zlibrary_enabled", false)
+                end,
+                callback = function()
+                    local currently_on = self.settings:isEnabled("zlibrary_enabled", false)
+                    if not currently_on and not SkoobZlib.isInstalled(self.ui) then
+                        self:notify(_("Z-Library plugin not detected. Install and enable zlibrary.koplugin first."), 4)
+                        return
+                    end
+                    self.settings:set("zlibrary_enabled", not currently_on)
+                end,
+            },
+    }
+    if self.settings:isEnabled("zlibrary_enabled", false) then
+        sub_items[#sub_items + 1] = {
+            text = _("Z-Library action"),
+            sub_item_table = {
+                {
+                    text = _("Search results"),
+                    checked_func = function()
+                        return self.settings:zlibraryMode() == "search"
+                    end,
+                    callback = function()
+                        self.settings:setZlibraryMode("search")
+                    end,
+                },
+                {
+                    text = _("Auto-download"),
+                    checked_func = function()
+                        return self.settings:zlibraryMode() == "download"
+                    end,
+                    callback = function()
+                        self.settings:setZlibraryMode("download")
+                    end,
+                },
+            },
+        }
+    end
+
+    return {
+        text = _("Settings"),
+        sub_item_table = sub_items,
     }
 end
 

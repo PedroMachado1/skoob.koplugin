@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.5.0 — 2026-12-23
+
+- **Optional Z-Library integration (`skoob_zlibrary.lua`, `skoob_settings.lua`, `main.lua`, `skoob_hub_pages.lua`, `icons/download.svg`):**
+  - Disabled by default; always visible in Book Details (dimmed when disabled) and prompts to enable when `zlibrary.koplugin` is detected (or warns to install it when missing).
+  - Supports **Search results** (default) and **Auto-download** modes in Settings (both Hub and KOReader menu), hidden until integration is enabled.
+  - Queries ISBN-13 / ISBN-10 first with automatic fallback to `title + author`, reusing the user's Z-Library filters, session, pagination, and search history.
+  - Handles offline state, missing Z-Library login (opens Z-Library login and resumes), `Access denied` (single re-login attempt), and no-results fallback (offers manual search prefilled with the title).
+  - Responsive 2×2 action button wrapping in Book Details on narrow screens when 4 actions are shown.
+- **Enriched Book Details (`skoob_hub_pages.lua`, `skoob_theme.lua`):**
+  - Fixed synopsis parsing for Skoob 5.7.1 `SectionResponse` (`details.about.description`) with legacy string and `description`/`synopsis` fallbacks.
+  - Added community rating card (`details.ratings`: average rating, stars, total ratings count, and 5★–1★ distribution bars).
+  - Added estimated reading time in the metadata header alongside ISBN/publisher (reads `details.about.items`, `options.calculated_reading_time.finish_pages_time_label`, `details.reading_journey`, or estimates at ~40 pages/hour).
+  - Larger cover (`126×186` scaled), subtitle support, higher e-ink contrast, and dynamic header height to avoid overlapping action buttons.
+- **Profile & Annual Goal redesign (`skoob_canvas.lua`, `skoob_hub_pages.lua`, `main.lua`):**
+  - Fixed square avatar corner bleed with circular scanline background masking in `Canvas.avatar`.
+  - Cleaner editorial layout with higher e-ink contrast across `@username`, annual goal details, reading rhythm, and active monthly chart labels.
+  - Added yearly **Ratings** and **Reviews** counts (`ratings.first_value`, `reviews.first_value`) and top 3 **Most read genres** (`most_read_genres`).
+- **Translations & tests (`l10n/pt_BR.lua`, `tests/test_skoob.lua`):** added PT-BR translations and unit tests for Z-Library bridge, dimmed Download button, enriched Book Details, circular avatar mask, and Profile redesign.
+
 ## 2.1.2 — 2026-12-22
 
 - **Remember login toggle (`skoob_settings.lua`, `main.lua`):** added an opt-in **Remember login: Off/On** button in the sign-in dialog to save and prefill e-mail (and password for legacy accounts). Saved credentials persist across session expiry, are cleared if toggled off on sign-in, and are removed on disconnect.

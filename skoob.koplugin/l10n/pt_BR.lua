@@ -266,4 +266,43 @@ return {
     ["Author"] = "Autor",
     ["Rating"] = "Nota",
     ["Pages"] = "Páginas",
+
+    -- Z-Library integration
+    ["Download"] = "Baixar",
+    ["Z-Library integration"] = "Integração com Z-Library",
+    ["Z-Library integration is disabled. Enable it now?"] =
+        "A integração com Z-Library está desativada. Deseja ativar agora?",
+    ["Enable"] = "Ativar",
+    ["Z-Library integration enabled."] = "Integração com Z-Library ativada.",
+    ["Z-Library action"] = "Ação do Z-Library",
+    ["Search results"] = "Abrir busca",
+    ["Auto-download"] = "Download automático",
+    ["Z-Library plugin not detected. Install and enable zlibrary.koplugin first."] =
+        "Plugin Z-Library não detectado. Instale e ative o zlibrary.koplugin primeiro.",
+    ["Searching Z-Library…"] = "Buscando no Z-Library…",
+    ["Sign in to Z-Library to search and download books."] =
+        "Faça login no Z-Library para buscar e baixar livros.",
+    ["Connect to the internet to search on Z-Library."] =
+        "Conecte-se à internet para buscar no Z-Library.",
+    ["Book has no title or ISBN to search on Z-Library."] =
+        "O livro não tem título ou ISBN para buscar no Z-Library.",
+    ["No results found on Z-Library. Open manual search?"] =
+        "Nenhum resultado encontrado no Z-Library. Abrir busca manual?",
+    ["Could not open Z-Library search."] =
+        "Não foi possível abrir a busca do Z-Library.",
+    ["Z-Library search failed (%1)."] =
+        "Falha na busca do Z-Library (%1).",
+
+    -- Book Detail enriched sections
+    ["Community rating"] = "Avaliação geral",
+    ["Reading time: %1"] = "Tempo de leitura: %1",
+    ["~%1h %2m"] = "~%1h %2min",
+    ["~%1h"] = "~%1h",
+    ["~%1m"] = "~%1min",
+    ["%1 ratings"] = "%1 avaliações",
+
+    -- Profile & Goal enriched sections
+    ["Ratings"] = "Avaliações",
+    ["Reviews"] = "Resenhas",
+    ["Top genres"] = "Gêneros mais lidos",
 }

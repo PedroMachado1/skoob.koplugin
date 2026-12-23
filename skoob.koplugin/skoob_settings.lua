@@ -10,6 +10,7 @@ local DEFAULT_BASE_URL = "https://prd-api.skoob.com.br/api/"
 local DEFAULT_PROGRESS_MODE = "pages"
 local DEFAULT_SYNC_INTERVAL_MINUTES = 15
 local DEFAULT_PAGES_BEFORE_PUSH = 20
+local DEFAULT_ZLIBRARY_MODE = "search"
 
 local function generateDeviceId()
     math.randomseed(os.time() + math.floor((os.clock() or 0) * 100000))
@@ -187,6 +188,20 @@ function Settings:setShelfView(view)
     end
 end
 
+function Settings:zlibraryMode()
+    local mode = self:get("zlibrary_mode", DEFAULT_ZLIBRARY_MODE)
+    if mode ~= "search" and mode ~= "download" then
+        return DEFAULT_ZLIBRARY_MODE
+    end
+    return mode
+end
+
+function Settings:setZlibraryMode(mode)
+    if mode == "search" or mode == "download" then
+        self:set("zlibrary_mode", mode)
+    end
+end
+
 function Settings:links()
     local links = self:get("links")
     if type(links) ~= "table" then
@@ -264,5 +279,6 @@ Settings.DEFAULT_BASE_URL = DEFAULT_BASE_URL
 Settings.DEFAULT_PROGRESS_MODE = DEFAULT_PROGRESS_MODE
 Settings.DEFAULT_SYNC_INTERVAL_MINUTES = DEFAULT_SYNC_INTERVAL_MINUTES
 Settings.DEFAULT_PAGES_BEFORE_PUSH = DEFAULT_PAGES_BEFORE_PUSH
+Settings.DEFAULT_ZLIBRARY_MODE = DEFAULT_ZLIBRARY_MODE
 
 return Settings
