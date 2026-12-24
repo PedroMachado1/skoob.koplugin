@@ -786,7 +786,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.5.0", "_meta version")
+assert_eq(meta.version, "2.6.0", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -2352,6 +2352,53 @@ do
     end
     assert_eq(table.concat(ai_texts, "\n"):find("Tempo de leitura: 6h 30m", 1, true) ~= nil, true, "book detail reads reading time from details.about.items")
 
+    -- reading_journey dates (e.g. 16/01/2026) must NOT be displayed as reading time; fall back to estimated hours, and use pal.ink for header metadata
+    local rt_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 1984, title = "1984", author = "George Orwell", pages = 336, publisher = "Ciranda Cultural" },
+                    details = {
+                        edition_id = 1984,
+                        title = "1984",
+                        author = "George Orwell",
+                        pages = 336,
+                        publisher = "Ciranda Cultural",
+                        isbn13 = "9786555522266",
+                        reading_journey = {
+                            steps = { { label = "Início", value = "16/01/2026" } },
+                        },
+                    },
+                    options = {},
+                    history = {},
+                },
+            },
+        },
+    })
+    rt_hub:init()
+    local rt_bb = makeFakeBB()
+    rt_hub:paintTo(rt_bb, 0, 0)
+    local rt_pal = Theme.palette()
+    local rt_texts = {}
+    local pub_color, isbn_color, time_color = nil, nil, nil
+    for _i, op in ipairs(rt_bb._ops) do
+        if op.op == "text" and op.text ~= nil then
+            local t = tostring(op.text)
+            rt_texts[#rt_texts + 1] = t
+            if t:find("Editora:", 1, true) then pub_color = op.color end
+            if t:find("ISBN:", 1, true) then isbn_color = op.color end
+            if t:find("Tempo de leitura:", 1, true) then time_color = op.color end
+        end
+    end
+    local rt_joined = table.concat(rt_texts, "\n")
+    assert_eq(rt_joined:find("16/01/2026", 1, true), nil, "reading_journey date is not shown as reading time")
+    assert_eq(rt_joined:find("Tempo de leitura: ~8h 24min", 1, true) ~= nil, true, "falls back to estimated reading hours for 336 pages")
+    assert_eq(pub_color, rt_pal.ink, "publisher line uses high-contrast pal.ink")
+    assert_eq(isbn_color, rt_pal.ink, "isbn line uses high-contrast pal.ink")
+    assert_eq(time_color, rt_pal.ink, "reading time line uses high-contrast pal.ink")
+
     screen_w, screen_h = orig_w, orig_h
     package.loaded["device"].screen.scaleBySize = orig_scale
 end
@@ -2500,6 +2547,779 @@ do
     screen_w, screen_h = orig_w, orig_h
     package.loaded["device"].screen.scaleBySize = orig_scale
 end
+end)()
+
+-- Skoob metadata reuse (sidecar custom_metadata.lua + custom cover + backup/restore)
+;(function()
+    local Metadata = require("skoob_metadata")
+
+    -- formatTitle
+    assert_eq(Metadata.formatTitle("Duna", "Edição de Luxo"), "Duna: Edição de Luxo", "formatTitle appends subtitle")
+    assert_eq(Metadata.formatTitle("Duna", ""), "Duna", "formatTitle ignores empty subtitle")
+    assert_eq(Metadata.formatTitle("Duna: Edição de Luxo", "edição de luxo"), "Duna: Edição de Luxo", "formatTitle avoids duplicate subtitle case-insensitively")
+    assert_eq(Metadata.formatTitle("Duna", "Duna"), "Duna", "formatTitle avoids identical subtitle")
+
+    -- buildCustomProps
+    local props, count = Metadata.buildCustomProps(
+        { edition_id = 1, title = "Fallback", author = "Fallback Author", year = 2000 },
+        {
+            title = "O Hobbit",
+            subtitle = "Lá e de Volta Outra Vez",
+            author = "J. R. R. Tolkien",
+            publisher = "HarperCollins",
+            year = 2019,
+            isbn13 = "9788595084742",
+            language = "pt-BR",
+            genres = { { name = "Fantasia" }, "Aventura" },
+            about = { description = "<p>Uma grande <b>aventura</b>.</p>" },
+        },
+        {}
+    )
+    assert_eq(count > 0, true, "buildCustomProps counts fields")
+    assert_eq(props.title, "O Hobbit: Lá e de Volta Outra Vez", "buildCustomProps formats title with subtitle")
+    assert_eq(props.authors, "J. R. R. Tolkien", "buildCustomProps sets authors")
+    assert_eq(props.publisher, "HarperCollins", "buildCustomProps sets publisher")
+    assert_eq(props.year, "2019", "buildCustomProps sets year string")
+    assert_eq(props.identifiers, "9788595084742", "buildCustomProps sets identifiers from isbn13")
+    assert_eq(props.language, "pt-BR", "buildCustomProps sets language")
+    assert_eq(props.keywords, "Fantasia, Aventura", "buildCustomProps joins genres into keywords")
+    assert_eq(props.description:find("Uma grande aventura.", 1, true) ~= nil, true, "buildCustomProps strips html from synopsis")
+    assert_eq(props.description:find("HarperCollins", 1, true) ~= nil, true, "buildCustomProps appends publisher footer")
+    assert_eq(props.description:find("2019", 1, true) ~= nil, true, "buildCustomProps appends year footer")
+    assert_eq(props.description:find("9788595084742", 1, true) ~= nil, true, "buildCustomProps appends isbn footer")
+
+    local minimal_props, minimal_count = Metadata.buildCustomProps({ title = "Só Título" }, nil, nil)
+    assert_eq(minimal_props.title, "Só Título", "buildCustomProps uses book fallback title")
+    assert_eq(minimal_props.authors, nil, "buildCustomProps omits empty authors")
+    assert_eq(minimal_props.description, nil, "buildCustomProps omits empty description")
+    assert_eq(minimal_count, 1, "buildCustomProps counts only non-empty fields")
+
+    -- In-memory FS + fake DocSettings for apply/restore lifecycle
+    local function makeFakeEnv(initial_files)
+        local files = {}
+        for k, v in pairs(initial_files or {}) do
+            files[k] = v
+        end
+        local flushed_custom = {}
+        local invalidated = {}
+        local saved_settings_store = {}
+
+        local function copyValue(v)
+            if type(v) ~= "table" then return v end
+            local out = {}
+            for k, item in pairs(v) do out[k] = copyValue(item) end
+            return out
+        end
+
+        local deps = {
+            ensure_dir = function() return true end,
+            file_exists = function(p) return files[p] ~= nil and #files[p] > 0 end,
+            read_file = function(p) return files[p] end,
+            write_file = function(p, data) files[p] = data; return true end,
+            remove_file = function(p) files[p] = nil; return true end,
+            doc_settings_mod = {
+                getSidecarDir = function(_self, doc_path)
+                    return doc_path:gsub("%.[^%.]+$", "") .. ".sdr"
+                end,
+                findCustomMetadataFile = function(_self, doc_path)
+                    local p = doc_path:gsub("%.[^%.]+$", "") .. ".sdr/custom_metadata.lua"
+                    return files[p] and p or nil
+                end,
+                findCustomCoverFile = function(_self, doc_path)
+                    local base = doc_path:gsub("%.[^%.]+$", "") .. ".sdr/"
+                    for _, ext in ipairs({ "jpg", "png", "jpeg" }) do
+                        local p = base .. "cover." .. ext
+                        if files[p] then return p end
+                    end
+                    return nil
+                end,
+                openSettingsFile = function(path)
+                    local data = copyValue(saved_settings_store[path] or {})
+                    return {
+                        data = data,
+                        sidecar_file = path,
+                        readSetting = function(self, k) return self.data[k] end,
+                        saveSetting = function(self, k, v) self.data[k] = copyValue(v) end,
+                        flushCustomMetadata = function(self, _doc_path)
+                            saved_settings_store[path] = copyValue(self.data)
+                            files[path] = "CUSTOM_META"
+                            flushed_custom[#flushed_custom + 1] = { path = path, data = copyValue(self.data) }
+                            return true
+                        end,
+                    }
+                end,
+            },
+            book_info_manager = {
+                deleteBookInfo = function(_self, doc_path)
+                    invalidated[#invalidated + 1] = doc_path
+                end,
+            },
+            backup_dir = "/tmp/meta_backups",
+        }
+        return deps, files, saved_settings_store, flushed_custom, invalidated
+    end
+
+    -- Case 1: no prior custom metadata or cover -> apply creates them, restore removes them
+    local deps1, files1, store1, _flushed1, inv1 = makeFakeEnv({ ["/skoob_cache/10.jpg"] = "SKOOB_COVER_10" })
+    local ui1 = {
+        document = {
+            file = "/books/duna.epub",
+            getProps = function() return { title = "Old", authors = "Old Author" } end,
+        },
+        doc_props = { title = "Old", authors = "Old Author" },
+    }
+    local res1 = Metadata.apply({
+        doc_path = "/books/duna.epub",
+        digest = "dg1",
+        book = { edition_id = 10, title = "Duna", author = "Frank Herbert" },
+        details = { title = "Duna", author = "Frank Herbert", description = "Arrakis." },
+        options = {},
+        cover_src = "/skoob_cache/10.jpg",
+        ui = ui1,
+        deps = deps1,
+    })
+    assert_eq(res1.ok, true, "apply succeeds without prior metadata")
+    assert_eq(res1.cover_applied, true, "apply copies cover")
+    assert_eq(res1.cover_pending, false, "apply marks cover not pending")
+    assert_eq(files1["/books/duna.sdr/cover.jpg"], "SKOOB_COVER_10", "apply writes cover.jpg to sidecar")
+    assert_eq(store1["/books/duna.sdr/custom_metadata.lua"].custom_props.title, "Duna", "apply writes custom_props.title")
+    assert_eq(ui1.doc_props.title, "Duna", "apply updates open ui.doc_props.title")
+    assert_eq(#inv1, 1, "apply invalidates BookInfoManager cache")
+
+    local restore1 = Metadata.restore({
+        doc_path = "/books/duna.epub",
+        digest = "dg1",
+        backup = res1.backup,
+        ui = ui1,
+        deps = deps1,
+    })
+    assert_eq(restore1.ok, true, "restore succeeds")
+    assert_eq(restore1.restored_previous, false, "restore reports clean removal when no prior metadata")
+    assert_eq(files1["/books/duna.sdr/custom_metadata.lua"], nil, "restore removes custom_metadata.lua")
+    assert_eq(files1["/books/duna.sdr/cover.jpg"], nil, "restore removes cover.jpg")
+    assert_eq(#inv1, 2, "restore invalidates BookInfoManager cache")
+
+    -- Case 2: existing custom metadata and custom cover -> backup once, re-apply keeps original backup, restore restores exact previous state
+    local deps2, files2, store2 = makeFakeEnv({
+        ["/books/neuromancer.sdr/custom_metadata.lua"] = "OLD_META",
+        ["/books/neuromancer.sdr/cover.png"] = "USER_CUSTOM_COVER",
+        ["/skoob_cache/20.jpg"] = "SKOOB_COVER_20",
+        ["/skoob_cache/21.jpg"] = "SKOOB_COVER_21",
+    })
+    store2["/books/neuromancer.sdr/custom_metadata.lua"] = { custom_props = { title = "Meu Título", authors = "Meu Autor" } }
+    local ui2 = { document = { file = "/books/neuromancer.epub" }, doc_props = { title = "Meu Título" } }
+    local first_apply = Metadata.apply({
+        doc_path = "/books/neuromancer.epub",
+        digest = "dg2",
+        book = { edition_id = 20, title = "Neuromancer", author = "William Gibson" },
+        details = { title = "Neuromancer", author = "William Gibson" },
+        cover_src = "/skoob_cache/20.jpg",
+        ui = ui2,
+        deps = deps2,
+    })
+    assert_eq(first_apply.ok, true, "first apply with prior metadata succeeds")
+    assert_eq(first_apply.backup.had_custom_metadata, true, "backup records had_custom_metadata")
+    assert_eq(first_apply.backup.custom_props.title, "Meu Título", "backup keeps previous custom_props")
+    assert_eq(first_apply.backup.had_custom_cover, true, "backup records had_custom_cover")
+    assert_eq(files2[first_apply.backup.cover_backup_path], "USER_CUSTOM_COVER", "backup copies previous cover bytes")
+    assert_eq(files2["/books/neuromancer.sdr/cover.png"], nil, "apply removes conflicting old cover.png after backing up")
+    assert_eq(files2["/books/neuromancer.sdr/cover.jpg"], "SKOOB_COVER_20", "apply writes new cover.jpg")
+
+    local second_apply = Metadata.apply({
+        doc_path = "/books/neuromancer.epub",
+        digest = "dg2",
+        existing_backup = first_apply.backup,
+        book = { edition_id = 21, title = "Neuromancer 2", author = "William Gibson" },
+        details = { title = "Neuromancer 2", author = "William Gibson" },
+        cover_src = "/skoob_cache/21.jpg",
+        ui = ui2,
+        deps = deps2,
+    })
+    assert_eq(second_apply.backup.custom_props.title, "Meu Título", "re-apply preserves original backup")
+
+    local restore2 = Metadata.restore({
+        doc_path = "/books/neuromancer.epub",
+        digest = "dg2",
+        backup = second_apply.backup,
+        ui = ui2,
+        deps = deps2,
+    })
+    assert_eq(restore2.ok, true, "restore with prior backup succeeds")
+    assert_eq(restore2.restored_previous, true, "restore reports previous metadata restored")
+    assert_eq(store2["/books/neuromancer.sdr/custom_metadata.lua"].custom_props.title, "Meu Título", "restore writes back original custom_props")
+    assert_eq(files2["/books/neuromancer.sdr/cover.jpg"], nil, "restore removes Skoob cover.jpg")
+    assert_eq(files2["/books/neuromancer.sdr/cover.png"], "USER_CUSTOM_COVER", "restore puts back original cover.png")
+    assert_eq(files2[first_apply.backup.cover_backup_path], nil, "restore deletes backup cover file")
+
+    -- Case 3: offline / missing cover -> text still applied, cover_pending = true
+    local deps3, files3, store3 = makeFakeEnv({})
+    local res3 = Metadata.apply({
+        doc_path = "/books/offline.epub",
+        digest = "dg3",
+        book = { edition_id = 30, title = "Livro Offline", author = "Autor" },
+        details = nil,
+        cover_src = nil,
+        cover_expected = true,
+        deps = deps3,
+    })
+    assert_eq(res3.ok, true, "offline apply still succeeds for text")
+    assert_eq(res3.cover_applied, false, "offline apply sets cover_applied=false")
+    assert_eq(res3.cover_pending, true, "offline apply sets cover_pending=true")
+    assert_eq(store3["/books/offline.sdr/custom_metadata.lua"].custom_props.title, "Livro Offline", "offline apply saves text metadata")
+    assert_eq(files3["/books/offline.sdr/cover.jpg"], nil, "offline apply does not write empty cover")
+
+    -- Settings: metadataSyncMode
+    local ms = makeMemSettings()
+    assert_eq(ms:metadataSyncMode(), "ask", "metadataSyncMode defaults to ask")
+    ms:setMetadataSyncMode("always")
+    assert_eq(ms:metadataSyncMode(), "always", "metadataSyncMode stores always")
+    ms:setMetadataSyncMode("invalid")
+    assert_eq(ms:metadataSyncMode(), "always", "metadataSyncMode ignores invalid value")
+    ms:setMetadataSyncMode("never")
+    assert_eq(ms:metadataSyncMode(), "never", "metadataSyncMode stores never")
+
+    -- main.lua integration: linkBook respects metadata_sync_mode (never / ask / always)
+    local SkoobMod = require("main")
+    local prompted = 0
+    local applied_auto = 0
+    local function makeMainStub(mode)
+        local s = makeMemSettings()
+        s:setTokens(VALID_JWT, VALID_JWT, "1")
+        s:setMetadataSyncMode(mode)
+        return setmetatable({
+            settings = s,
+            digest = "md5_test",
+            isOnline = function() return false end,
+            scheduleIntervalSync = function() end,
+            notify = function() end,
+            promptMetadataOnLink = function() prompted = prompted + 1 end,
+            applyBookMetadata = function() applied_auto = applied_auto + 1 end,
+            api = {},
+            covers = { cachedPath = function() return nil end },
+        }, { __index = SkoobMod })
+    end
+
+    makeMainStub("never"):linkBook({ edition_id = 1, title = "A" })
+    assert_eq(prompted, 0, "linkBook never does not prompt")
+    assert_eq(applied_auto, 0, "linkBook never does not auto-apply")
+
+    makeMainStub("ask"):linkBook({ edition_id = 2, title = "B" })
+    assert_eq(prompted, 1, "linkBook ask opens prompt")
+    assert_eq(applied_auto, 0, "linkBook ask does not auto-apply immediately")
+
+    makeMainStub("always"):linkBook({ edition_id = 3, title = "C" })
+    assert_eq(applied_auto, 1, "linkBook always applies metadata automatically")
+
+    -- Re-linking preserves existing metadata backup/applied flags
+    local relink_stub = makeMainStub("never")
+    relink_stub.settings:setLink("md5_test", {
+        edition_id = 10,
+        title = "Old Ed",
+        metadata_applied = true,
+        metadata_cover_applied = true,
+        metadata_backup = { had_custom_metadata = false },
+        metadata_edition_id = 10,
+    })
+    relink_stub:linkBook({ edition_id = 20, title = "New Ed" })
+    local relinked = relink_stub.settings:getLink("md5_test")
+    assert_eq(relinked.edition_id, 20, "relink updates edition_id")
+    assert_eq(relinked.metadata_applied, true, "relink preserves metadata_applied")
+    assert_eq(type(relinked.metadata_backup) == "table", true, "relink preserves metadata_backup")
+    assert_eq(relinked.metadata_edition_id, 10, "relink preserves metadata_edition_id")
+
+    -- display_title synced in open ui.doc_props on apply and restore
+    assert_eq(ui1.doc_props.title, "Old", "restore resets ui1.doc_props.title from document:getProps()")
+    assert_eq(ui1.doc_props.display_title, "Old", "restore resets ui1.doc_props.display_title from document:getProps()")
+    local ui_dt = { document = { file = "/books/dt.epub" }, doc_props = { title = "Old", display_title = "Old" } }
+    local deps_dt = makeFakeEnv({ ["/skoob_cache/dt.jpg"] = "IMG" })
+    Metadata.apply({
+        doc_path = "/books/dt.epub",
+        digest = "dg_dt",
+        book = { edition_id = 99, title = "Novo Título" },
+        cover_src = "/skoob_cache/dt.jpg",
+        ui = ui_dt,
+        deps = deps_dt,
+    })
+    assert_eq(ui_dt.doc_props.display_title, "Novo Título", "apply updates ui.doc_props.display_title")
+
+    -- buildSettingsRows includes metadata_sync_mode cycling ask -> always -> never -> ask
+    local rows_stub = makeMainStub("ask")
+    local rows = rows_stub:buildSettingsRows()
+    local meta_row = nil
+    for _i, r in ipairs(rows) do
+        if r.key == "metadata_sync_mode" then meta_row = r end
+    end
+    assert_eq(meta_row ~= nil, true, "settings includes metadata_sync_mode row")
+    meta_row.on_tap()
+    assert_eq(rows_stub.settings:metadataSyncMode(), "always", "metadata_sync_mode cycles ask -> always")
+    rows = rows_stub:buildSettingsRows()
+    for _i, r in ipairs(rows) do
+        if r.key == "metadata_sync_mode" then meta_row = r end
+    end
+    meta_row.on_tap()
+    assert_eq(rows_stub.settings:metadataSyncMode(), "never", "metadata_sync_mode cycles always -> never")
+    rows = rows_stub:buildSettingsRows()
+    for _i, r in ipairs(rows) do
+        if r.key == "metadata_sync_mode" then meta_row = r end
+    end
+    meta_row.on_tap()
+    assert_eq(rows_stub.settings:metadataSyncMode(), "ask", "metadata_sync_mode cycles never -> ask")
+
+    -- Book Detail page shows Update metadata and Restore originals buttons when linked/applied
+    local SkoobHub = require("skoob_hub")
+    local detail_applied_called = 0
+    local detail_restored_called = 0
+    local d_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 77, title = "Duna", author = "Frank Herbert" },
+                    details = { edition_id = 77, title = "Duna", author = "Frank Herbert" },
+                    is_linked = true,
+                    can_link = false,
+                    can_manage_metadata = true,
+                    metadata_applied = true,
+                    history = {},
+                },
+            },
+        },
+        on_detail_sync = function() end,
+        on_detail_apply_metadata = function() detail_applied_called = detail_applied_called + 1 end,
+        on_detail_restore_metadata = function() detail_restored_called = detail_restored_called + 1 end,
+    })
+    d_hub:init()
+    local d_bb = makeFakeBB()
+    d_hub:paintTo(d_bb, 0, 0)
+    local d_texts = {}
+    for _i, op in ipairs(d_bb._ops) do
+        if op.op == "text" and op.text ~= nil then d_texts[#d_texts + 1] = tostring(op.text) end
+    end
+    local d_joined = table.concat(d_texts, "\n")
+    assert_eq(d_joined:find("Atualizar metadados", 1, true) ~= nil, true, "detail shows Atualizar metadados when linked")
+    assert_eq(d_joined:find("Restaurar originais", 1, true) ~= nil, true, "detail shows Restaurar originais when metadata applied")
+
+    local found_apply, found_restore = false, false
+    for _i, hb in ipairs(d_hub.hitboxes or {}) do
+        if hb.id == "detail:apply_metadata" then
+            found_apply = true
+            hb.callback()
+        elseif hb.id == "detail:restore_metadata" then
+            found_restore = true
+            hb.callback()
+        end
+    end
+    assert_eq(found_apply, true, "detail registers detail:apply_metadata hitbox")
+    assert_eq(found_restore, true, "detail registers detail:restore_metadata hitbox")
+    assert_eq(detail_applied_called, 1, "detail:apply_metadata invokes callback")
+    assert_eq(detail_restored_called, 1, "detail:restore_metadata invokes callback")
+
+    -- 1. Book Detail shows Update metadata for already-linked book even when opened from shelf (is_linked=false, can_manage_metadata=true)
+    local shelf_meta_called = 0
+    local sd_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 88, title = "1984", author = "George Orwell" },
+                    details = { edition_id = 88, title = "1984", author = "George Orwell" },
+                    is_linked = false,
+                    can_link = false,
+                    can_manage_metadata = true,
+                    metadata_applied = false,
+                    history = {},
+                },
+            },
+        },
+        on_detail_apply_metadata = function() shelf_meta_called = shelf_meta_called + 1 end,
+    })
+    sd_hub:init()
+    local sd_bb = makeFakeBB()
+    sd_hub:paintTo(sd_bb, 0, 0)
+    local sd_texts = {}
+    for _i, op in ipairs(sd_bb._ops) do
+        if op.op == "text" and op.text ~= nil then sd_texts[#sd_texts + 1] = tostring(op.text) end
+    end
+    assert_eq(table.concat(sd_texts, "\n"):find("Atualizar metadados", 1, true) ~= nil, true, "detail shows Atualizar metadados from shelf when can_manage_metadata=true")
+    local sd_found = false
+    for _i, hb in ipairs(sd_hub.hitboxes or {}) do
+        if hb.id == "detail:apply_metadata" then
+            sd_found = true
+            hb.callback()
+        end
+    end
+    assert_eq(sd_found, true, "detail registers apply_metadata hitbox when can_manage_metadata=true")
+    assert_eq(shelf_meta_called, 1, "apply_metadata callback fires from shelf detail")
+
+    -- 2. findLinkByEdition locates linked book across all links and linkBook stores doc_path
+    local doc_stub = makeMainStub("never")
+    doc_stub.documentPath = function() return "/books/1984.epub" end
+    doc_stub:linkBook({ edition_id = 88, title = "1984" })
+    assert_eq(doc_stub.settings:getLink("md5_test").doc_path, "/books/1984.epub", "linkBook persists doc_path")
+    doc_stub.digest = nil
+    local found_dg, found_lnk = doc_stub:findLinkByEdition(88)
+    assert_eq(found_dg, "md5_test", "findLinkByEdition finds digest outside reader")
+    assert_eq(found_lnk.doc_path, "/books/1984.epub", "findLinkByEdition returns stored doc_path")
+
+    -- 3. Popup Sync button defaults to white (active=false) and turns black (active=true) only when clicked
+    local SkoobPopup = require("skoob_popup")
+    local orig_force_repaint = package.loaded["ui/uimanager"].forceRePaint
+    local seen_sync_active_before = nil
+    local seen_sync_active_during = nil
+    local sync_cb_called = 0
+    local popup = SkoobPopup:new({
+        connected = true,
+        link = { edition_id = 88, title = "1984", author = "George Orwell", status = "reading" },
+        on_sync = function() sync_cb_called = sync_cb_called + 1 end,
+    })
+    popup:init()
+    local Canvas = require("skoob_canvas")
+    local orig_circle = Canvas.circleButton
+    local captured_active = {}
+    Canvas.circleButton = function(bb, cx, cy, r, opts)
+        captured_active[opts.icon] = opts.active
+        return orig_circle(bb, cx, cy, r, opts)
+    end
+    popup:paintTo(makeFakeBB(), 0, 0)
+    seen_sync_active_before = captured_active["sync"]
+    package.loaded["ui/uimanager"].forceRePaint = function()
+        captured_active = {}
+        popup:paintTo(makeFakeBB(), 0, 0)
+        seen_sync_active_during = captured_active["sync"]
+    end
+    for _i, hb in ipairs(popup.hitboxes or {}) do
+        if hb.id == "sync" then
+            hb.callback()
+            break
+        end
+    end
+    Canvas.circleButton = orig_circle
+    package.loaded["ui/uimanager"].forceRePaint = orig_force_repaint
+    assert_eq(seen_sync_active_before, false, "popup sync button defaults to white (active=false)")
+    assert_eq(seen_sync_active_during, true, "popup sync button turns black (active=true) while syncing")
+    assert_eq(sync_cb_called, 1, "popup sync button invokes on_sync")
+
+    -- Popup sync footer ("Synced today at..." / "Not synced yet") uses high-contrast pal.ink
+    local foot_bb = makeFakeBB()
+    local foot_popup = SkoobPopup:new({
+        connected = true,
+        link = { edition_id = 88, title = "1984", author = "George Orwell", status = "reading", synced_at = os.time() },
+    })
+    foot_popup:init()
+    foot_popup:paintTo(foot_bb, 0, 0)
+    local foot_color = nil
+    for _i, op in ipairs(foot_bb._ops) do
+        if op.op == "text" and op.text ~= nil and tostring(op.text):find("Sincronizado", 1, true) then
+            foot_color = op.color
+        end
+    end
+    assert_eq(foot_color, Theme.palette().ink, "popup sync footer uses high-contrast pal.ink")
+
+    -- 4. Sync moves want_to_read -> reading automatically and retries HTTP 404
+    local wtr_settings = makeMemSettings()
+    wtr_settings:setLink("wtr1", { edition_id = 500, title = "Livro Quero Ler", pages = 200, status = "want_to_read" })
+    local calls_wtr = {}
+    local wtr_sync = Sync:new({
+        setBookStatus = function(_self, ed, st)
+            calls_wtr[#calls_wtr + 1] = "status:" .. tostring(ed) .. ":" .. tostring(st)
+            return { ok = true }, 200
+        end,
+        postHistory = function(_self, ed, ptype, pval)
+            calls_wtr[#calls_wtr + 1] = "history:" .. tostring(ed) .. ":" .. tostring(ptype) .. ":" .. tostring(pval)
+            return { ok = true }, 200
+        end,
+    }, wtr_settings, function() return 1000 end, function() return "2026-12-23" end)
+    local wtr_res = wtr_sync:pushProgress("wtr1", 0.1, { force = true })
+    assert_eq(wtr_res.state, "sent", "want_to_read book syncs after promoting to reading")
+    assert_eq(wtr_res.moved_to_reading, true, "want_to_read result reports moved_to_reading")
+    assert_eq(calls_wtr[1], "status:500:reading", "setBookStatus(reading) called before postHistory")
+    assert_eq(calls_wtr[2], "history:500:pages:20", "postHistory called after promoting to reading")
+    assert_eq(wtr_settings:getLink("wtr1").status, "reading", "link status updated to reading")
+
+    local r404_settings = makeMemSettings()
+    r404_settings:setLink("r404", { edition_id = 501, title = "Livro 404", pages = 100, status = nil })
+    local r404_attempts = 0
+    local r404_status_calls = 0
+    local r404_sync = Sync:new({
+        setBookStatus = function(_self, _ed, st)
+            if st == "reading" then
+                r404_status_calls = r404_status_calls + 1
+                return { ok = true }, 200
+            end
+            return nil, 400
+        end,
+        postHistory = function(_self)
+            r404_attempts = r404_attempts + 1
+            if r404_attempts == 1 then
+                return nil, 404, "not_found"
+            end
+            return { ok = true }, 200
+        end,
+    }, r404_settings, function() return 1000 end, function() return "2026-12-23" end)
+    local r404_res = r404_sync:pushProgress("r404", 0.25, { force = true })
+    assert_eq(r404_res.state, "sent", "404 retries after promoting to reading")
+    assert_eq(r404_res.moved_to_reading, true, "404 retry reports moved_to_reading")
+    assert_eq(r404_status_calls, 1, "404 triggers single setBookStatus(reading)")
+    assert_eq(r404_attempts, 2, "404 retries postHistory once")
+
+    -- 5. syncCurrentBook with defer_notify returns message instead of showing InfoMessage before popup reopens
+    local dn_notified = 0
+    local dn_stub = makeMainStub("never")
+    dn_stub.settings:setLink("md5_test", { edition_id = 502, title = "Livro", pages = 100, status = "reading" })
+    dn_stub.isOnline = function() return true end
+    dn_stub.currentPercent = function() return 0.5 end
+    dn_stub.notify = function() dn_notified = dn_notified + 1 end
+    dn_stub.sync = {
+        flushOutbox = function() return { sent = 0 } end,
+        pushProgress = function() return { state = "rejected", status = 404 } end,
+    }
+    local dn_res = dn_stub:syncCurrentBook({ force = true, defer_notify = true })
+    assert_eq(dn_notified, 0, "defer_notify suppresses immediate InfoMessage")
+    assert_eq(type(dn_res._notify_text) == "string" and dn_res._notify_text:find("404", 1, true) ~= nil, true, "defer_notify returns error message text")
+
+    -- 6. syncCurrentBook early exits also respect defer_notify
+    local early_notified = 0
+    local early_stub = makeMainStub("never")
+    early_stub.settings:setLink("md5_test", { edition_id = 502, title = "Livro", pages = 100 })
+    early_stub.currentPercent = function() return nil end
+    early_stub.notify = function() early_notified = early_notified + 1 end
+    local early_res = early_stub:syncCurrentBook({ force = true, defer_notify = true })
+    assert_eq(early_notified, 0, "early exit respects defer_notify")
+    assert_eq(type(early_res._notify_text) == "string" and #early_res._notify_text > 0, true, "early exit returns _notify_text")
+
+    -- 7. InvalidateMetadataCache broadcast + doc_settings cache reset + clearing injected ui.doc_props on restore
+    local broadcasted = {}
+    local ds_resets = 0
+    local deps_ev, files_ev = makeFakeEnv({ ["/skoob_cache/70.jpg"] = "COVER70" })
+    deps_ev.ui_manager = {
+        broadcastEvent = function(_self, ev) broadcasted[#broadcasted + 1] = ev end,
+    }
+    deps_ev.event_cls = {
+        new = function(_self, name, arg) return { name = name, arg = arg } end,
+    }
+    local ui_ev = {
+        document = {
+            file = "/books/ev.epub",
+            getProps = function() return { title = "Original EPUB" } end,
+        },
+        doc_props = { title = "Original EPUB", display_title = "Original EPUB" },
+        doc_settings = {
+            getCustomCoverFile = function(_self, force) if force then ds_resets = ds_resets + 1 end end,
+            getCustomMetadataFile = function(_self, force) if force then ds_resets = ds_resets + 1 end end,
+        },
+    }
+    local ev_apply = Metadata.apply({
+        doc_path = "/books/ev.epub",
+        digest = "dg_ev",
+        book = { edition_id = 70, title = "Skoob Title" },
+        details = { title = "Skoob Title", publisher = "Ed", year = 2024, description = "Sinopse", genres = { "Sci-Fi" } },
+        cover_src = "/skoob_cache/70.jpg",
+        ui = ui_ev,
+        deps = deps_ev,
+    })
+    assert_eq(ev_apply.ok, true, "apply with event broadcast succeeds")
+    assert_eq(#broadcasted, 1, "apply broadcasts InvalidateMetadataCache")
+    assert_eq(broadcasted[1].name, "InvalidateMetadataCache", "event name is InvalidateMetadataCache")
+    assert_eq(broadcasted[1].arg, "/books/ev.epub", "event carries doc_path")
+    assert_eq(ds_resets, 2, "apply resets doc_settings custom cover & metadata caches")
+    assert_eq(ui_ev.doc_props.description ~= nil, true, "apply sets description on ui.doc_props")
+    assert_eq(ui_ev.doc_props.keywords, "Sci-Fi", "apply sets keywords on ui.doc_props")
+
+    local ev_restore = Metadata.restore({
+        doc_path = "/books/ev.epub",
+        digest = "dg_ev",
+        backup = ev_apply.backup,
+        ui = ui_ev,
+        deps = deps_ev,
+    })
+    assert_eq(ev_restore.ok, true, "restore succeeds")
+    assert_eq(ui_ev.doc_props.title, "Original EPUB", "restore restores original title")
+    assert_eq(ui_ev.doc_props.description, nil, "restore clears Skoob-injected description from ui.doc_props")
+    assert_eq(ui_ev.doc_props.keywords, nil, "restore clears Skoob-injected keywords from ui.doc_props")
+    assert_eq(ui_ev.doc_props.publisher, nil, "restore clears Skoob-injected publisher from ui.doc_props")
+    assert_eq(#broadcasted, 2, "restore broadcasts InvalidateMetadataCache")
+
+    -- 8. flushCustomMetadata returning nil/false is treated as failure, and alternate candidate dir is removed on restore
+    local deps_fail, _files_fail = makeFakeEnv({})
+    deps_fail.doc_settings_mod.openSettingsFile = function(path)
+        return {
+            data = {},
+            sidecar_file = path,
+            saveSetting = function(self, k, v) self.data[k] = v end,
+            flushCustomMetadata = function() return nil end,
+        }
+    end
+    local fail_res = Metadata.apply({
+        doc_path = "/books/fail.epub",
+        digest = "dg_fail",
+        book = { edition_id = 71, title = "Fail" },
+        deps = deps_fail,
+    })
+    assert_eq(fail_res.ok, false, "apply fails when flushCustomMetadata returns nil")
+    assert_eq(fail_res.reason, "flush_failed", "apply reports flush_failed reason")
+
+    local deps_alt, files_alt = makeFakeEnv({})
+    local alt_path = "/hash_dir/abc/custom_metadata.lua"
+    deps_alt.doc_settings_mod.findCustomMetadataFile = function() return files_alt[alt_path] and alt_path or nil end
+    deps_alt.doc_settings_mod.openSettingsFile = function(path)
+        return {
+            data = {},
+            sidecar_file = path,
+            saveSetting = function(self, k, v) self.data[k] = v end,
+            flushCustomMetadata = function() files_alt[alt_path] = "ALT"; return true end,
+        }
+    end
+    local alt_apply = Metadata.apply({
+        doc_path = "/books/alt.epub",
+        digest = "dg_alt",
+        book = { edition_id = 72, title = "Alt" },
+        deps = deps_alt,
+    })
+    assert_eq(alt_apply.ok, true, "apply succeeds with alternate custom_metadata path")
+    assert_eq(alt_apply.backup.applied_metadata_path, alt_path, "backup records actual written custom_metadata path")
+    Metadata.restore({ doc_path = "/books/alt.epub", digest = "dg_alt", backup = alt_apply.backup, deps = deps_alt })
+    assert_eq(files_alt[alt_path], nil, "restore removes actual written custom_metadata path in alternate dir")
+
+    -- 9. Cover safety: abort if existing cover cannot be backed up; keep old cover if new cover write fails; fail restore if backup cover unreadable
+    local deps_nb, files_nb = makeFakeEnv({
+        ["/books/nb.sdr/cover.png"] = "EXISTING_USER_COVER",
+        ["/skoob_cache/80.jpg"] = "NEW_COVER",
+    })
+    deps_nb.ensure_dir = function(p) return p ~= "/tmp/meta_backups" end
+    local nb_res = Metadata.apply({
+        doc_path = "/books/nb.epub",
+        digest = "dg_nb",
+        book = { edition_id = 80, title = "NB" },
+        cover_src = "/skoob_cache/80.jpg",
+        deps = deps_nb,
+    })
+    assert_eq(nb_res.ok, false, "apply aborts when existing cover cannot be backed up")
+    assert_eq(nb_res.reason, "cover_backup_failed", "apply reports cover_backup_failed")
+    assert_eq(files_nb["/books/nb.sdr/cover.png"], "EXISTING_USER_COVER", "existing cover untouched when backup fails")
+
+    local deps_wf, files_wf = makeFakeEnv({
+        ["/books/wf.sdr/cover.png"] = "KEEP_ME",
+        ["/skoob_cache/81.jpg"] = "NEW_COVER",
+    })
+    local orig_wf_write = deps_wf.write_file
+    deps_wf.write_file = function(p, data)
+        if p:match("/cover%.jpg$") then return false end
+        return orig_wf_write(p, data)
+    end
+    local wf_res = Metadata.apply({
+        doc_path = "/books/wf.epub",
+        digest = "dg_wf",
+        book = { edition_id = 81, title = "WF" },
+        cover_src = "/skoob_cache/81.jpg",
+        deps = deps_wf,
+    })
+    assert_eq(wf_res.ok, true, "text metadata still applies when cover write fails")
+    assert_eq(wf_res.cover_applied, false, "cover_applied is false when write fails")
+    assert_eq(files_wf["/books/wf.sdr/cover.png"], "KEEP_ME", "existing cover is NOT deleted when new cover write fails")
+
+    -- Missing backup cover causes restore to fail cleanly instead of reporting ok=true
+    files_wf[wf_res.backup.cover_backup_path] = nil
+    local wf_restore = Metadata.restore({
+        doc_path = "/books/wf.epub",
+        digest = "dg_wf",
+        backup = wf_res.backup,
+        deps = deps_wf,
+    })
+    assert_eq(wf_restore.ok, false, "restore fails if backed-up cover cannot be read")
+    assert_eq(wf_restore.reason, "cover_restore_failed", "restore reports cover_restore_failed")
+
+    -- 10. buildCustomProps handles empty strings/tables and year=0 cleanly
+    local clean_props = Metadata.buildCustomProps(
+        { title = "Book Title", author = "Book Author", publisher = "Book Pub", year = 2020, genres = { "Drama" } },
+        { title = "", authors = {}, publisher = "", year = 0, genres = {} },
+        { year = "0" }
+    )
+    assert_eq(clean_props.title, "Book Title", "empty details.title falls back to book.title")
+    assert_eq(clean_props.authors, "Book Author", "empty details.authors falls back to book.author")
+    assert_eq(clean_props.publisher, "Book Pub", "empty details.publisher falls back to book.publisher")
+    assert_eq(clean_props.year, "2020", "year=0 falls back to valid book.year")
+    assert_eq(clean_props.keywords, "Drama", "empty details.genres falls back to book.genres")
+    local zero_year_props = Metadata.buildCustomProps({ title = "T", year = 0 }, nil, nil)
+    assert_eq(zero_year_props.year, nil, "year=0 is omitted when no valid fallback exists")
+
+    -- 11. Covers:clearFailed and force_retry unblock previously failed cover downloads
+    local CoversMod = require("skoob_covers")
+    local cov = CoversMod:new("/tmp/skoob_test_covers_retry")
+    local p900 = cov:pathFor(900)
+    cov.failed[p900] = true
+    cov:clearFailed(900)
+    assert_eq(cov.failed[p900], nil, "clearFailed(edition_id) clears specific failed entry")
+    cov.failed[p900] = true
+    cov:clearFailed()
+    assert_eq(cov.failed[p900], nil, "clearFailed() clears all failed entries")
+
+    -- 12. Sync:flushOutbox promotes want_to_read / retries 404 (even if cached status was reading) without writing global _
+    local ob_settings = makeMemSettings()
+    ob_settings:setLink("ob1", { edition_id = 600, title = "Offline Book", pages = 100, status = "reading" })
+    local ob_status_calls, ob_hist_calls = 0, 0
+    local ob_sync = Sync:new({
+        setBookStatus = function(_self, _ed, st)
+            if st == "reading" then
+                ob_status_calls = ob_status_calls + 1
+                return { ok = true }, 200
+            end
+            return nil, 400
+        end,
+        postHistory = function()
+            ob_hist_calls = ob_hist_calls + 1
+            if ob_hist_calls == 1 then return nil, 404, "not_found" end
+            return { ok = true }, 200
+        end,
+    }, ob_settings, function() return 2000 end, function() return "2026-12-23" end)
+    ob_sync:pushProgress("ob1", 0.3, { offline = true, force = true })
+    local prev_global_underscore = rawget(_G, "_")
+    local ob_res = ob_sync:flushOutbox()
+    assert_eq(rawget(_G, "_"), prev_global_underscore, "flushOutbox does not clobber global _")
+    assert_eq(ob_res.sent, 1, "flushOutbox sends queued progress after 404 promotion")
+    assert_eq(ob_res.dropped, 0, "flushOutbox does not drop 404 progress")
+    assert_eq(ob_status_calls, 1, "flushOutbox promotes to reading once even when cached status was reading")
+
+    -- 13. drawBookDetail hides metadata row when is_linked=true but can_manage_metadata=false
+    local no_doc_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 89, title = "Sem Arquivo" },
+                    details = { edition_id = 89, title = "Sem Arquivo" },
+                    is_linked = true,
+                    can_link = false,
+                    can_manage_metadata = false,
+                    metadata_applied = false,
+                    history = {},
+                },
+            },
+        },
+        on_detail_sync = function() end,
+        on_detail_apply_metadata = function() end,
+    })
+    no_doc_hub:init()
+    no_doc_hub:paintTo(makeFakeBB(), 0, 0)
+    local found_no_doc_meta = false
+    for _i, hb in ipairs(no_doc_hub.hitboxes or {}) do
+        if hb.id == "detail:apply_metadata" then found_no_doc_meta = true end
+    end
+    assert_eq(found_no_doc_meta, false, "detail hides metadata button when can_manage_metadata is false")
+
+    -- 14. Main Menu settingsMenuItem includes Update book metadata submenu
+    local menu_stub = makeMainStub("ask")
+    local menu_item = menu_stub:settingsMenuItem()
+    local found_meta_menu = nil
+    for _i, sub in ipairs(menu_item.sub_item_table or {}) do
+        if sub.text == "Metadados ao vincular" or sub.text == "Update book metadata" then
+            found_meta_menu = sub
+        end
+    end
+    assert_eq(found_meta_menu ~= nil, true, "settingsMenuItem includes Update book metadata submenu")
+    assert_eq(#(found_meta_menu.sub_item_table or {}), 3, "Update book metadata submenu has 3 choices (Ask/Always/Never)")
 end)()
 
 print("ALL SKOOB TESTS PASSED")

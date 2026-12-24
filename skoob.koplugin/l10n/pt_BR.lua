@@ -305,4 +305,24 @@ return {
     ["Ratings"] = "Avaliações",
     ["Reviews"] = "Resenhas",
     ["Top genres"] = "Gêneros mais lidos",
+
+    -- Metadata reuse
+    ["Update book metadata"] = "Metadados ao vincular",
+    ["Ask"] = "Perguntar",
+    ["Always"] = "Sempre",
+    ["Never"] = "Nunca",
+    ["Update metadata"] = "Atualizar metadados",
+    ["Restore originals"] = "Restaurar originais",
+    ["Apply Skoob metadata and cover?"] = "Aplicar metadados e capa do Skoob?",
+    ["Apply"] = "Aplicar",
+    ["Always apply"] = "Sempre aplicar",
+    ["Updating book metadata…"] = "Atualizando metadados…",
+    ["Metadata and cover updated from Skoob."] = "Metadados e capa atualizados com o Skoob.",
+    ["Metadata updated from Skoob. Cover pending (connect and tap Update metadata)."] =
+        "Metadados atualizados com o Skoob. Capa pendente (conecte-se e toque em Atualizar metadados).",
+    ["Could not update metadata (%1)."] = "Não foi possível atualizar os metadados (%1).",
+    ["Original metadata restored."] = "Metadados originais restaurados.",
+    ["Previous custom metadata restored."] = "Metadados customizados anteriores restaurados.",
+    ["Could not restore metadata (%1)."] = "Não foi possível restaurar os metadados (%1).",
+    ["Moved to Reading."] = "Movido para Lendo.",
 }

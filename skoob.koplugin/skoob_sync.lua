@@ -191,6 +191,53 @@ function Sync:sendProgressSmart(digest, link, op, timeout, api_options)
     return nil, status, err, nil, false
 end
 
+function Sync:sendProgressWithAutoReading(digest, link, op, timeout, api_options)
+    local moved_to_reading = false
+    local function promoteToReading()
+        if type(self.api.setBookStatus) ~= "function" then
+            return false
+        end
+        local st_data = self.api:setBookStatus(op.edition_id, "reading", timeout, api_options)
+        if st_data ~= nil then
+            self:recordStatusSynced(digest, "reading")
+            local refreshed = self.settings:getLink(digest)
+            if type(refreshed) == "table" then
+                link = refreshed
+            end
+            link.status = "reading"
+            moved_to_reading = true
+            return true
+        end
+        return false
+    end
+
+    if link.status == "want_to_read" then
+        promoteToReading()
+    end
+
+    local data, status, err, history_id, updated = self:sendProgressSmart(
+        digest,
+        link,
+        op,
+        timeout,
+        api_options
+    )
+
+    if data == nil and status == 404 and not moved_to_reading then
+        if promoteToReading() then
+            data, status, err, history_id, updated = self:sendProgressSmart(
+                digest,
+                link,
+                op,
+                timeout,
+                api_options
+            )
+        end
+    end
+
+    return data, status, err, history_id, updated, moved_to_reading
+end
+
 function Sync:pushProgress(digest, percent, opts)
     opts = opts or {}
     local link = self.settings:getLink(digest)
@@ -225,7 +272,7 @@ function Sync:pushProgress(digest, percent, opts)
         return { state = "queued", progress_type = progress_type, progress_value = progress_value }
     end
 
-    local data, status, err, history_id, updated = self:sendProgressSmart(
+    local data, status, err, history_id, updated, moved_to_reading = self:sendProgressWithAutoReading(
         digest,
         link,
         op,
@@ -241,6 +288,7 @@ function Sync:pushProgress(digest, percent, opts)
             progress_value = progress_value,
             status = status,
             updated = updated,
+            moved_to_reading = moved_to_reading,
         }
     end
 
@@ -353,8 +401,8 @@ function Sync:flushOutbox(opts)
         if op.type == "progress" then
             local link = self.settings:getLink(op.digest) or { edition_id = op.edition_id }
             local has_comment = op.text ~= nil and op.text ~= ""
-            local history_id
-            data, status, _, history_id = self:sendProgressSmart(op.digest, link, op, opts.timeout)
+            local _err, history_id
+            data, status, _err, history_id = self:sendProgressWithAutoReading(op.digest, link, op, opts.timeout)
             if data ~= nil then
                 self:recordProgressSynced(op.digest, op.progress_type, op.progress_value, history_id, has_comment)
             end

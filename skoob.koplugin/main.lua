@@ -14,6 +14,7 @@ local Covers = require("skoob_covers")
 local Dialogs = require("skoob_dialogs")
 local I18n = require("skoob_i18n")
 local LinkLogin = require("skoob_link_login")
+local Metadata = require("skoob_metadata")
 local Settings = require("skoob_settings")
 local SkoobHub = require("skoob_hub")
 local SkoobPopup = require("skoob_popup")
@@ -29,6 +30,7 @@ local Skoob = WidgetContainer:extend({
 })
 
 local SYNC_INTERVALS = { 0, 5, 15, 30, 60 }
+local METADATA_SYNC_MODES = { "ask", "always", "never" }
 local SECONDS_PER_MINUTE = 60
 local PUSH_DEBOUNCE_SECONDS = 5
 local SEARCH_MIN_LENGTH = 2
@@ -49,6 +51,15 @@ local function statusLabel(key)
         end
     end
     return key or _("No status")
+end
+
+local function metadataSyncModeLabel(mode)
+    if mode == "always" then
+        return _("Always")
+    elseif mode == "never" then
+        return _("Never")
+    end
+    return _("Ask")
 end
 
 local function trim(text)
@@ -185,6 +196,17 @@ function Skoob:documentDigest()
     return nil
 end
 
+function Skoob:documentPath()
+    if self.ui == nil or self.ui.document == nil then
+        return nil
+    end
+    local file = self.ui.document.file
+    if type(file) == "string" and file ~= "" then
+        return file
+    end
+    return nil
+end
+
 function Skoob:docProps()
     local props = (self.ui and self.ui.doc_props) or {}
     local raw = {}
@@ -222,6 +244,24 @@ end
 
 function Skoob:currentLink()
     return self.settings:getLink(self.digest)
+end
+
+function Skoob:findLinkByEdition(edition_id)
+    local target = tonumber(edition_id)
+    if target == nil then
+        return nil, nil
+    end
+    local cur = self:currentLink()
+    if cur ~= nil and tonumber(cur.edition_id) == target then
+        return self.digest, cur
+    end
+    local links = self.settings:links()
+    for digest, link in pairs(links) do
+        if type(link) == "table" and tonumber(link.edition_id) == target then
+            return digest, link
+        end
+    end
+    return nil, nil
 end
 
 function Skoob:userLabel()
@@ -417,6 +457,9 @@ end
 
 function Skoob:onNetworkConnected()
     self.api:clearBackoff()
+    if self.covers and type(self.covers.clearFailed) == "function" then
+        self.covers:clearFailed()
+    end
     self:flushOutboxQuietly()
     if self:isReaderOpen() and self.digest ~= nil and self:currentLink() ~= nil then
         if self.settings:isEnabled("auto_sync", true) then
@@ -551,6 +594,63 @@ function Skoob:progressSummary(link, percent)
     return T(_("%1% complete"), tostring(pct))
 end
 
+function Skoob:performDisconnect()
+    local links = self.settings:links()
+    for _dg, link in pairs(links) do
+        if type(link) == "table" and link.metadata_backup then
+            Metadata.cleanupBackup(link.metadata_backup)
+        end
+    end
+    self.settings:disconnect()
+    self.shelf_state.items = {}
+    self.shelf_state.page = 1
+    self.shelf_state.total_pages = 1
+    self.shelf_state.search_term = nil
+    self.shelf_state.loading_more = false
+    self.search_state.items = {}
+    self.search_state.query = ""
+    self:cancelAllTasks()
+    self:notify(_("Disconnected from Skoob."), 3)
+    if self.active_hub then
+        self.active_hub:cancelCoverQueue()
+        self.active_hub:update({
+            connected = false,
+            user = {},
+            avatar_path = nil,
+            stats = nil,
+            shelf = { items = {}, page = 1, total_pages = 1, search_term = nil, loading_more = false },
+            search = { items = {}, query = "" },
+            page_stack = {},
+            outbox = {},
+            pending_count = 0,
+        })
+    end
+end
+
+function Skoob:unlinkCurrentBook()
+    if self.digest == nil then
+        return
+    end
+    local link = self.settings:getLink(self.digest)
+    local unlinked_edition = link and tonumber(link.edition_id) or nil
+    if type(link) == "table" and link.metadata_backup then
+        Metadata.cleanupBackup(link.metadata_backup)
+    end
+    self.settings:setLink(self.digest, nil)
+    if self.active_hub then
+        local top = self.active_hub:currentPage()
+        if top and top.name == "book_detail" and type(top.data) == "table" and top.data.book
+            and tonumber(top.data.book.edition_id) == unlinked_edition then
+            top.data.is_linked = false
+            top.data.can_link = true
+            top.data.can_manage_metadata = false
+            top.data.metadata_applied = false
+        end
+        self.active_hub:refresh()
+    end
+    self:notify(_("Book unlinked."), 2)
+end
+
 function Skoob:buildSettingsRows(on_change)
     local mode = self.settings:progressMode()
     local auto_sync = self.settings:isEnabled("auto_sync", true)
@@ -621,6 +721,24 @@ function Skoob:buildSettingsRows(on_change)
             end,
         },
         {
+            key = "metadata_sync_mode",
+            kind = "choice",
+            label = _("Update book metadata"),
+            value_label = metadataSyncModeLabel(self.settings:metadataSyncMode()),
+            on_tap = function()
+                local current = self.settings:metadataSyncMode()
+                local next_mode = METADATA_SYNC_MODES[1]
+                for i, v in ipairs(METADATA_SYNC_MODES) do
+                    if v == current then
+                        next_mode = METADATA_SYNC_MODES[(i % #METADATA_SYNC_MODES) + 1]
+                        break
+                    end
+                end
+                self.settings:setMetadataSyncMode(next_mode)
+                if on_change then on_change() end
+            end,
+        },
+        {
             key = "zlibrary_enabled",
             kind = "toggle",
             label = _("Z-Library integration"),
@@ -661,30 +779,7 @@ function Skoob:buildSettingsRows(on_change)
                     ok_text = _("Disconnect"),
                     cancel_text = _("Cancel"),
                     ok_callback = function()
-                        self.settings:disconnect()
-                        self.shelf_state.items = {}
-                        self.shelf_state.page = 1
-                        self.shelf_state.total_pages = 1
-                        self.shelf_state.search_term = nil
-                        self.shelf_state.loading_more = false
-                        self.search_state.items = {}
-                        self.search_state.query = ""
-                        self:cancelAllTasks()
-                        self:notify(_("Disconnected from Skoob."), 3)
-                        if self.active_hub then
-                            self.active_hub:cancelCoverQueue()
-                            self.active_hub:update({
-                                connected = false,
-                                user = {},
-                                avatar_path = nil,
-                                stats = nil,
-                                shelf = { items = {}, page = 1, total_pages = 1, search_term = nil, loading_more = false },
-                                search = { items = {}, query = "" },
-                                page_stack = {},
-                                outbox = {},
-                                pending_count = 0,
-                            })
-                        end
+                        self:performDisconnect()
                     end,
                 }))
             end,
@@ -803,8 +898,7 @@ function Skoob:openHub(opts)
                     label = _("Unlink this book"),
                     icon = "close",
                     callback = function()
-                        self.settings:setLink(self.digest, nil)
-                        self:notify(_("Book unlinked."), 2)
+                        self:unlinkCurrentBook()
                     end,
                 }
             end
@@ -910,10 +1004,10 @@ function Skoob:openHub(opts)
             self:showBookDetail(book)
         end,
         on_search_link = function(book)
-            self:linkBook(book)
+            self:linkBook(book, { skip_metadata_prompt = true })
             local ob = self.settings:outbox()
             hub:update({ outbox = ob, pending_count = #ob })
-            self:showBookDetail(book)
+            self:showBookDetail(book, { trigger_metadata_sync = true })
         end,
         on_profile_refresh = function()
             self:refreshHubProfile(true)
@@ -1223,8 +1317,11 @@ function Skoob:showPanel(force_stats)
         pending_count = #self.settings:outbox(),
         on_login = function() self:showLoginDialog() end,
         on_sync = function()
-            self:syncCurrentBook({ force = true })
+            local res = self:syncCurrentBook({ force = true, defer_notify = true })
             self:showPanel(false)
+            if res and res._notify_text then
+                self:notify(res._notify_text, res._notify_timeout)
+            end
         end,
         on_comment = function()
             self:showCommentUpdateDialog(function() self:showPanel(false) end)
@@ -1269,25 +1366,29 @@ end
 
 function Skoob:syncCurrentBook(opts)
     opts = opts or {}
-    if not self.settings:isConnected() then
-        if not opts.silent then
-            self:notify(_("Connect your Skoob account first."), 3)
+    local function finishNotify(res, text, timeout)
+        if opts.silent then
+            return res
         end
-        return
+        if opts.defer_notify then
+            res._notify_text = text
+            res._notify_timeout = timeout or 3
+        else
+            self:notify(text, timeout or 3)
+        end
+        return res
+    end
+
+    if not self.settings:isConnected() then
+        return finishNotify({ state = "disconnected" }, _("Connect your Skoob account first."), 3)
     end
     if self.digest == nil or self:currentLink() == nil then
-        if not opts.silent then
-            self:notify(_("Link this book to a Skoob edition before syncing."), 3)
-        end
-        return
+        return finishNotify({ state = "unlinked" }, _("Link this book to a Skoob edition before syncing."), 3)
     end
 
     local percent = self:currentPercent()
     if percent == nil then
-        if not opts.silent then
-            self:notify(_("Could not read current book progress."), 3)
-        end
-        return
+        return finishNotify({ state = "no_progress" }, _("Could not read current book progress."), 3)
     end
 
     local timeout = opts.leaving and Api.LEAVING_TIMEOUT or nil
@@ -1313,21 +1414,22 @@ function Skoob:syncCurrentBook(opts)
     if res.state == "sent" then
         local action_txt = res.updated and _("Progress updated on Skoob: %1.") or _("Progress sent to Skoob: %1.")
         local msg = T(action_txt, formatProgress(res.progress_type, res.progress_value))
+        if res.moved_to_reading then
+            msg = _("Moved to Reading.") .. " " .. msg
+        end
         if flush_info and flush_info.sent > 0 then
             msg = msg .. "\n" .. T(_("Offline queue sent: %1 item(s)."), tostring(flush_info.sent))
         end
-        self:notify(msg, 3)
+        return finishNotify(res, msg, 3)
     elseif res.state == "unchanged" then
-        self:notify(T(_("Progress already synced (%1)."), formatProgress(res.progress_type, res.progress_value)), 2)
+        return finishNotify(res, T(_("Progress already synced (%1)."), formatProgress(res.progress_type, res.progress_value)), 2)
     elseif res.state == "queued" then
-        self:notify(T(_("Saved to offline queue (%1). Will send when back online."), formatProgress(res.progress_type, res.progress_value)), 3)
+        return finishNotify(res, T(_("Saved to offline queue (%1). Will send when back online."), formatProgress(res.progress_type, res.progress_value)), 3)
     elseif res.state == "auth_failed" then
-        self:notify(_("Authentication failed. Please sign in to Skoob again."), 4)
+        return finishNotify(res, _("Authentication failed. Please sign in to Skoob again."), 4)
     else
-        self:notify(T(_("Could not sync (HTTP %1)."), tostring(res.status or "?")), 4)
+        return finishNotify(res, T(_("Could not sync (HTTP %1)."), tostring(res.status or "?")), 4)
     end
-
-    return res
 end
 
 function Skoob:flushOutboxQuietly()
@@ -1743,11 +1845,179 @@ function Skoob:performBookSearch(query)
     self.active_hub:enqueueMissingCovers(items)
 end
 
-function Skoob:linkBook(book)
+function Skoob:applyBookMetadata(book, details, options, opts)
+    opts = opts or {}
+    local target_digest = opts.digest or self.digest
+    local link = target_digest and self.settings:getLink(target_digest) or nil
+    if link == nil and book and book.edition_id then
+        target_digest, link = self:findLinkByEdition(book.edition_id)
+    end
+    local doc_path = opts.doc_path or (target_digest == self.digest and self:documentPath() or nil) or (link and link.doc_path)
+    if target_digest == nil or doc_path == nil or doc_path == "" or link == nil then
+        return { ok = false, reason = "unlinked" }
+    end
+
+    local edition_id = tonumber((details and details.edition_id) or (book and book.edition_id) or link.edition_id)
+    local target_book = book or {
+        edition_id = edition_id,
+        title = link.title,
+        author = link.author,
+        cover_filename = link.cover_filename,
+        year = link.year,
+    }
+    local fetched_details = details
+    local fetched_options = options
+    local cover_src = edition_id and self.covers:cachedPath(edition_id) or nil
+
+    local function fetchMissing()
+        if self:isOnline() and edition_id then
+            if fetched_details == nil then
+                fetched_details = self.api:getBookDetails(edition_id)
+            end
+            if fetched_options == nil then
+                fetched_options = self.api:getBookOptions(edition_id)
+            end
+            local cover_url = (fetched_details and fetched_details.cover_filename)
+                or (fetched_options and fetched_options.cover_filename)
+                or target_book.cover_filename
+                or link.cover_filename
+            if cover_src == nil and Covers.isAllowedUrl(cover_url) then
+                cover_src = self.covers:download(edition_id, cover_url, true)
+            end
+        end
+    end
+
+    if opts.show_loading ~= false and self:isOnline() and (fetched_details == nil or cover_src == nil) then
+        Dialogs.withLoading(_("Updating book metadata…"), fetchMissing)
+    else
+        fetchMissing()
+    end
+
+    local cover_url = (fetched_details and fetched_details.cover_filename)
+        or (fetched_options and fetched_options.cover_filename)
+        or target_book.cover_filename
+        or link.cover_filename
+    local res = Metadata.apply({
+        doc_path = doc_path,
+        digest = target_digest,
+        book = target_book,
+        details = fetched_details,
+        options = fetched_options,
+        cover_src = cover_src,
+        cover_expected = Covers.isAllowedUrl(cover_url) or cover_src ~= nil,
+        existing_backup = link.metadata_backup,
+        ui = self.ui,
+    })
+
+    if res.ok then
+        link.doc_path = doc_path
+        link.metadata_applied = true
+        link.metadata_cover_applied = res.cover_applied == true
+        link.metadata_backup = res.backup
+        link.metadata_edition_id = edition_id
+        self.settings:setLink(target_digest, link)
+    end
+
+    if opts.after_fn then
+        opts.after_fn(res)
+    end
+
+    if res.ok then
+        if res.cover_pending then
+            self:notify(_("Metadata updated from Skoob. Cover pending (connect and tap Update metadata)."), 4)
+        else
+            self:notify(_("Metadata and cover updated from Skoob."), 3)
+        end
+    elseif not opts.silent then
+        self:notify(T(_("Could not update metadata (%1)."), tostring(res.reason or _("error"))), 4)
+    end
+    return res
+end
+
+function Skoob:restoreBookMetadata(after_fn, opts)
+    opts = opts or {}
+    local target_digest = opts.digest or self.digest
+    local link = target_digest and self.settings:getLink(target_digest) or nil
+    local doc_path = opts.doc_path or (target_digest == self.digest and self:documentPath() or nil) or (link and link.doc_path)
+    if target_digest == nil or doc_path == nil or doc_path == "" or link == nil or not link.metadata_applied then
+        return { ok = false, reason = "not_applied" }
+    end
+
+    local res = Metadata.restore({
+        doc_path = doc_path,
+        digest = target_digest,
+        backup = link.metadata_backup,
+        ui = self.ui,
+    })
+
+    if res.ok then
+        link.metadata_applied = nil
+        link.metadata_cover_applied = nil
+        link.metadata_backup = nil
+        link.metadata_edition_id = nil
+        self.settings:setLink(target_digest, link)
+    end
+
+    if after_fn then
+        after_fn(res)
+    end
+
+    if res.ok then
+        if res.restored_previous then
+            self:notify(_("Previous custom metadata restored."), 3)
+        else
+            self:notify(_("Original metadata restored."), 3)
+        end
+    else
+        self:notify(T(_("Could not restore metadata (%1)."), tostring(res.reason or _("error"))), 4)
+    end
+    return res
+end
+
+function Skoob:promptMetadataOnLink(book, details, options, after_fn)
+    UIManager:show(Dialogs.ActionsSheet:new({
+        title = _("Apply Skoob metadata and cover?"),
+        actions = {
+            {
+                id = "apply_once",
+                label = _("Apply"),
+                icon = "check",
+                callback = function()
+                    self:applyBookMetadata(book, details, options, { after_fn = after_fn })
+                end,
+            },
+            {
+                id = "apply_always",
+                label = _("Always apply"),
+                icon = "link",
+                callback = function()
+                    self.settings:setMetadataSyncMode("always")
+                    if self.active_hub then
+                        self.active_hub:update({ settings_rows = self:buildSettingsRows() })
+                    end
+                    self:applyBookMetadata(book, details, options, { after_fn = after_fn })
+                end,
+            },
+            {
+                id = "not_now",
+                label = _("Not now"),
+                icon = "close",
+                callback = function()
+                    if after_fn then after_fn({ ok = false, reason = "skipped" }) end
+                end,
+            },
+        },
+    }))
+end
+
+function Skoob:linkBook(book, link_opts)
     if self.digest == nil or book == nil or book.edition_id == nil then
         return
     end
+    link_opts = type(link_opts) == "table" and link_opts or {}
 
+    local prev_link = self.settings:getLink(self.digest)
+    local doc_path = self:documentPath()
     local link = {
         edition_id = tonumber(book.edition_id),
         title = book.title or book.book_title,
@@ -1756,14 +2026,23 @@ function Skoob:linkBook(book)
         status = book.status,
         rating = tonumber(book.rating),
         cover_filename = book.cover_filename,
+        doc_path = doc_path or (type(prev_link) == "table" and prev_link.doc_path or nil),
         synced_at = nil,
     }
+    if type(prev_link) == "table" then
+        link.metadata_applied = prev_link.metadata_applied
+        link.metadata_cover_applied = prev_link.metadata_cover_applied
+        link.metadata_backup = prev_link.metadata_backup
+        link.metadata_edition_id = prev_link.metadata_edition_id
+    end
     self.settings:setLink(self.digest, link)
     self:scheduleIntervalSync()
 
+    local fetched_options = link_opts.options
     if self:isOnline() then
-        local options = self.api:getBookOptions(link.edition_id)
+        local options = fetched_options or self.api:getBookOptions(link.edition_id)
         if type(options) == "table" then
+            fetched_options = options
             if tonumber(options.pages) and tonumber(options.pages) > 0 then
                 link.pages = tonumber(options.pages)
             end
@@ -1784,6 +2063,18 @@ function Skoob:linkBook(book)
     end
 
     self:notify(T(_("Linked to: %1"), link.title or tostring(link.edition_id)), 3)
+
+    if not link_opts.skip_metadata_prompt then
+        local meta_mode = self.settings:metadataSyncMode()
+        if meta_mode == "always" then
+            self:applyBookMetadata(book, link_opts.details, fetched_options, {
+                auto = true,
+                after_fn = link_opts.after_metadata,
+            })
+        elseif meta_mode == "ask" then
+            self:promptMetadataOnLink(book, link_opts.details, fetched_options, link_opts.after_metadata)
+        end
+    end
 end
 
 function Skoob:showShelfSearchDialog(active_filter, return_fn)
@@ -1862,6 +2153,16 @@ function Skoob:showBookDetail(book, opts)
     local edition_id = tonumber(book.edition_id)
     local cur_link = self:currentLink()
     local is_linked = cur_link ~= nil and tonumber(cur_link.edition_id) == edition_id
+    local matched_digest, matched_link = self:findLinkByEdition(edition_id)
+    local open_doc_path = is_linked and self:documentPath() or nil
+    if is_linked and open_doc_path and cur_link and cur_link.doc_path ~= open_doc_path then
+        cur_link.doc_path = open_doc_path
+        self.settings:setLink(self.digest, cur_link)
+        matched_link = cur_link
+    end
+    local meta_digest = is_linked and self.digest or matched_digest
+    local meta_doc_path = open_doc_path or (matched_link and matched_link.doc_path) or nil
+    local can_manage_metadata = meta_digest ~= nil and type(meta_doc_path) == "string" and meta_doc_path ~= ""
 
     local details = nil
     local options = nil
@@ -1913,6 +2214,8 @@ function Skoob:showBookDetail(book, opts)
         progress_text = progress_text,
         is_linked = is_linked,
         can_link = self.digest ~= nil and not is_linked,
+        can_manage_metadata = can_manage_metadata,
+        metadata_applied = can_manage_metadata and matched_link ~= nil and matched_link.metadata_applied == true,
         zlibrary_enabled = self.settings:isEnabled("zlibrary_enabled", false),
         expanded = false,
         revealed_spoilers = {},
@@ -1968,15 +2271,37 @@ function Skoob:showBookDetail(book, opts)
             self:downloadBookViaZlibrary(target_book or book, details)
         end
         hub.on_detail_sync = function()
-            self:syncCurrentBook({ force = true })
+            local res = self:syncCurrentBook({ force = true })
+            if res and res.moved_to_reading then
+                detail_data.status = "reading"
+                book.status = "reading"
+                for _i, item in ipairs(self.shelf_state.items or {}) do
+                    if tonumber(item.edition_id) == edition_id then
+                        item.status = "reading"
+                    end
+                end
+            end
             local ob = self.settings:outbox()
             hub:update({ outbox = ob, pending_count = #ob })
         end
         hub.on_detail_link = function(chosen)
-            self:linkBook(chosen)
+            self:linkBook(chosen, {
+                details = details,
+                options = options,
+                after_metadata = function(meta_res)
+                    if meta_res and meta_res.ok then
+                        detail_data.metadata_applied = true
+                    end
+                    hub:refresh()
+                end,
+            })
             local linked = self:currentLink()
+            meta_digest = self.digest
+            meta_doc_path = self:documentPath() or (linked and linked.doc_path) or nil
             detail_data.is_linked = true
             detail_data.can_link = false
+            detail_data.can_manage_metadata = meta_digest ~= nil and type(meta_doc_path) == "string" and meta_doc_path ~= ""
+            detail_data.metadata_applied = linked ~= nil and linked.metadata_applied == true
             if linked then
                 detail_data.status = linked.status or detail_data.status
                 detail_data.rating = linked.rating or detail_data.rating
@@ -1989,6 +2314,29 @@ function Skoob:showBookDetail(book, opts)
             local ob = self.settings:outbox()
             hub:update({ outbox = ob, pending_count = #ob })
         end
+        hub.on_detail_apply_metadata = function(chosen)
+            self:applyBookMetadata(chosen or book, details, options, {
+                digest = meta_digest,
+                doc_path = meta_doc_path,
+                after_fn = function(meta_res)
+                    if meta_res and meta_res.ok then
+                        detail_data.metadata_applied = true
+                    end
+                    hub:refresh()
+                end,
+            })
+        end
+        hub.on_detail_restore_metadata = function()
+            self:restoreBookMetadata(function(res)
+                if res and res.ok then
+                    detail_data.metadata_applied = false
+                end
+                hub:refresh()
+            end, {
+                digest = meta_digest,
+                doc_path = meta_doc_path,
+            })
+        end
     end
 
     local same_open_detail = self.active_hub and self.active_hub:currentPage()
@@ -1997,13 +2345,16 @@ function Skoob:showBookDetail(book, opts)
         and self.active_hub:currentPage().data.book
         and tonumber(self.active_hub:currentPage().data.book.edition_id) == edition_id
 
+    local target_hub = nil
     if same_open_detail then
         attachDetailCallbacks(self.active_hub)
         self.active_hub:currentPage().data = detail_data
         self.active_hub:refresh()
+        target_hub = self.active_hub
     elseif self.active_hub and not direct_from_reader then
         attachDetailCallbacks(self.active_hub)
         self.active_hub:pushPage("book_detail", detail_data)
+        target_hub = self.active_hub
     else
         local hub = self:openHub({
             return_to_reader = direct_from_reader,
@@ -2011,6 +2362,30 @@ function Skoob:showBookDetail(book, opts)
             enqueue_covers = false,
         })
         attachDetailCallbacks(hub)
+        hub:refresh()
+        target_hub = hub
+    end
+
+    if type(opts) == "table" and opts.trigger_metadata_sync and can_manage_metadata then
+        local meta_mode = self.settings:metadataSyncMode()
+        local function afterMeta(meta_res)
+            if meta_res and meta_res.ok then
+                detail_data.metadata_applied = true
+            end
+            if target_hub and self.active_hub == target_hub then
+                target_hub:refresh()
+            end
+        end
+        if meta_mode == "always" then
+            self:applyBookMetadata(book, details, options, {
+                auto = true,
+                digest = meta_digest,
+                doc_path = meta_doc_path,
+                after_fn = afterMeta,
+            })
+        elseif meta_mode == "ask" then
+            self:promptMetadataOnLink(book, details, options, afterMeta)
+        end
     end
 end
 
@@ -2101,33 +2476,35 @@ function Skoob:showStatusDialog(target, after_fn)
         statuses = STATUSES,
         on_select = function(item)
             local saved = false
+            local notify_text = nil
             if is_linked and self.digest ~= nil then
                 local res = self.sync:setStatus(self.digest, item.key, {
                     offline = not self:isOnline(),
                 })
                 if res.state == "sent" then
                     saved = true
-                    self:notify(T(_("Status updated to: %1."), item.label), 3)
+                    notify_text = T(_("Status updated to: %1."), item.label)
                 elseif res.state == "queued" then
                     saved = true
-                    self:notify(T(_("Status '%1' saved offline."), item.label), 3)
+                    notify_text = T(_("Status '%1' saved offline."), item.label)
                 else
-                    self:notify(_("Could not update status."), 3)
+                    notify_text = _("Could not update status.")
                 end
             else
                 if not self:isOnline() then
-                    self:notify(_("Offline. Cannot update status."), 3)
+                    notify_text = _("Offline. Cannot update status.")
                 else
                     local data = self.api:setBookStatus(edition_id, item.key)
                     if data ~= nil then
                         saved = true
-                        self:notify(T(_("Status updated to: %1."), item.label), 3)
+                        notify_text = T(_("Status updated to: %1."), item.label)
                     else
-                        self:notify(_("Could not update status."), 3)
+                        notify_text = _("Could not update status.")
                     end
                 end
             end
             if after_fn then after_fn(saved and { ok = true, status = item.key } or nil) end
+            if notify_text then self:notify(notify_text, 3) end
         end,
         on_cancel = after_fn,
     })
@@ -2153,33 +2530,35 @@ function Skoob:showRatingDialog(custom_title, target, after_fn)
         current_rating = current_rating,
         on_select = function(stars)
             local saved = false
+            local notify_text = nil
             if is_linked and self.digest ~= nil then
                 local res = self.sync:setRating(self.digest, stars, {
                     offline = not self:isOnline(),
                 })
                 if res.state == "sent" then
                     saved = true
-                    self:notify(T(_("Rating saved: %1 ★."), tostring(stars)), 3)
+                    notify_text = T(_("Rating saved: %1 ★."), tostring(stars))
                 elseif res.state == "queued" then
                     saved = true
-                    self:notify(T(_("Rating (%1 ★) saved offline."), tostring(stars)), 3)
+                    notify_text = T(_("Rating (%1 ★) saved offline."), tostring(stars))
                 else
-                    self:notify(_("Could not save rating."), 3)
+                    notify_text = _("Could not save rating.")
                 end
             else
                 if not self:isOnline() then
-                    self:notify(_("Offline. Cannot save rating."), 3)
+                    notify_text = _("Offline. Cannot save rating.")
                 else
                     local data = self.api:setBookRating(edition_id, stars)
                     if data ~= nil then
                         saved = true
-                        self:notify(T(_("Rating saved: %1 ★."), tostring(stars)), 3)
+                        notify_text = T(_("Rating saved: %1 ★."), tostring(stars))
                     else
-                        self:notify(_("Could not save rating."), 3)
+                        notify_text = _("Could not save rating.")
                     end
                 end
             end
             if after_fn then after_fn(saved and { ok = true, rating = stars } or nil) end
+            if notify_text then self:notify(notify_text, 3) end
         end,
         on_cancel = after_fn,
     })
@@ -2213,8 +2592,9 @@ function Skoob:showCommentUpdateDialog(after_fn)
                     callback = function()
                         local text = trim(dialog:getInputText())
                         UIManager:close(dialog)
-                        self:syncCurrentBook({ force = true, text = text, is_spoiler = true })
+                        local res = self:syncCurrentBook({ force = true, text = text, is_spoiler = true, defer_notify = true })
                         if after_fn then after_fn() end
+                        if res and res._notify_text then self:notify(res._notify_text, res._notify_timeout) end
                     end,
                 },
                 {
@@ -2223,8 +2603,9 @@ function Skoob:showCommentUpdateDialog(after_fn)
                     callback = function()
                         local text = trim(dialog:getInputText())
                         UIManager:close(dialog)
-                        self:syncCurrentBook({ force = true, text = text, is_spoiler = false })
+                        local res = self:syncCurrentBook({ force = true, text = text, is_spoiler = false, defer_notify = true })
                         if after_fn then after_fn() end
+                        if res and res._notify_text then self:notify(res._notify_text, res._notify_timeout) end
                     end,
                 },
             },
@@ -2349,8 +2730,7 @@ function Skoob:buildMenuItems()
             items[#items + 1] = {
                 text = _("Unlink this book"),
                 callback = function()
-                    self.settings:setLink(self.digest, nil)
-                    self:notify(_("Book unlinked."), 2)
+                    self:unlinkCurrentBook()
                 end,
             }
         else
@@ -2395,9 +2775,7 @@ function Skoob:buildMenuItems()
                 ok_text = _("Disconnect"),
                 cancel_text = _("Cancel"),
                 ok_callback = function()
-                    self:cancelAllTasks()
-                    self.settings:disconnect()
-                    self:notify(_("Disconnected from Skoob."), 2)
+                    self:performDisconnect()
                 end,
             }))
         end,
@@ -2490,6 +2868,38 @@ function Skoob:settingsMenuItem()
             {
                 text = _("Sync interval"),
                 sub_item_table = interval_items,
+            },
+            {
+                text = _("Update book metadata"),
+                sub_item_table = {
+                    {
+                        text = _("Ask"),
+                        checked_func = function()
+                            return self.settings:metadataSyncMode() == "ask"
+                        end,
+                        callback = function()
+                            self.settings:setMetadataSyncMode("ask")
+                        end,
+                    },
+                    {
+                        text = _("Always"),
+                        checked_func = function()
+                            return self.settings:metadataSyncMode() == "always"
+                        end,
+                        callback = function()
+                            self.settings:setMetadataSyncMode("always")
+                        end,
+                    },
+                    {
+                        text = _("Never"),
+                        checked_func = function()
+                            return self.settings:metadataSyncMode() == "never"
+                        end,
+                        callback = function()
+                            self.settings:setMetadataSyncMode("never")
+                        end,
+                    },
+                },
             },
             {
                 text = _("Z-Library integration"),

@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.6.0 — 2026-12-23
+
+- **Reuse Skoob metadata & cover for downloaded books (`skoob_metadata.lua`, `skoob_settings.lua`, `skoob_covers.lua`, `main.lua`, `skoob_hub_pages.lua`):**
+  - Writes Skoob metadata (`title` with non-duplicated `subtitle`, `authors`, clean synopsis + `Publisher • Year • ISBN` footer, `publisher`, `year`, `identifiers`, `language`, `keywords`) into KOReader's sidecar `custom_metadata.lua` (`custom_props`) and saves the edition cover as `<sidecar>/cover.<ext>` — leaving the original ebook file and its `partial_md5_checksum` untouched.
+  - Invalidates KOReader caches immediately via `InvalidateMetadataCache` broadcast, open `doc_settings` cache reset, `ui.doc_props` sync, and optional `BookInfoManager:deleteBookInfo`.
+  - Added **Update book metadata** preference in both Hub Settings and KOReader Main Menu (**Ask** default, **Always**, **Never**), with a 3-choice prompt (**Apply**, **Always apply**, **Not now**) when linking an edition.
+  - Added **Update metadata** and **Restore originals** actions on Book Details (for books open in the reader and for already-linked books accessed from the Bookshelf once `doc_path` is recorded).
+  - Backs up any pre-existing `custom_props` and custom cover once before overwriting, restores the exact previous state (or cleans up Skoob-created sidecar files) on restore, and cleans up backup cover files on unlink/disconnect.
+  - Offline/failed cover downloads still apply text metadata, mark cover as pending, and allow retrying once back online (`Covers:clearFailed` + `force_retry`).
+- **Auto-promote `Want to read` books on sync (`skoob_sync.lua`, `main.lua`):**
+  - Automatically promotes `want_to_read` books to `reading` before sending reading history and retries HTTP 404 once after promoting — both during live sync and when flushing the offline queue (`flushOutbox`).
+  - Fixed accidental global `_` write in `Sync:flushOutbox` and updated Book Details/Bookshelf status when a book is auto-promoted.
+- **Reader Popup & Book Details polish (`skoob_popup.lua`, `skoob_hub_pages.lua`, `main.lua`):**
+  - Reader Popup **Sync** circle button now renders white by default and turns black while syncing.
+  - Deferred toast notifications after popup refresh so sync/status/rating/comment messages always appear on top of the popup.
+  - Fixed reading time extraction so dates from `reading_journey` (e.g. `16/01/2026`) are never displayed as reading duration, falling back to estimated hours (`~Xh Ym`).
+  - Improved e-ink text contrast (`pal.ink`) on Book Details metadata lines (publisher, ISBN, reading time, subtitle, progress) and Reader Popup sync footer, and widened rating distribution labels (`4.5 ★`).
+- **Translations & tests (`l10n/pt_BR.lua`, `tests/test_skoob.lua`):** added PT-BR translations (0 missing keys) and unit tests covering metadata formatting, backup/restore, cache invalidation, cover retry, `flushOutbox` 404 promotion, popup feedback, reading time date filtering, and menu parity.
+
 ## 2.5.0 — 2026-12-23
 
 - **Optional Z-Library integration (`skoob_zlibrary.lua`, `skoob_settings.lua`, `main.lua`, `skoob_hub_pages.lua`, `icons/download.svg`):**

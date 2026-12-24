@@ -232,7 +232,7 @@ function SkoobPopup:paintTo(bb, _ox, _oy)
 
     local r = Theme.s(26)
     local actions = {
-        { id = "sync", label = _("Sync"), icon = "sync", active = true, cb = self.on_sync },
+        { id = "sync", label = _("Sync"), icon = "sync", active = self.syncing == true, cb = self.on_sync },
         { id = "comment", label = _("Comment"), icon = "comment", active = false, cb = self.on_comment },
         { id = "status", label = _("Status"), icon = "status", active = false, cb = self.on_status },
         { id = "rate", label = _("Rate"), icon = "star", active = false, cb = self.on_rate },
@@ -249,6 +249,16 @@ function SkoobPopup:paintTo(bb, _ox, _oy)
             active = act.active,
         })
         Canvas.hit(self, cx - r - Theme.s(12), cy, (r + Theme.s(12)) * 2, Theme.s(82), function()
+            if act.id == "sync" then
+                self.syncing = true
+                UIManager:setDirty(self, function()
+                    local c = self.card_rect
+                    return "ui", c and Geom:new(c) or self.dimen
+                end)
+                if type(UIManager.forceRePaint) == "function" then
+                    pcall(function() UIManager:forceRePaint() end)
+                end
+            end
             UIManager:close(self)
             if act.cb then act.cb() end
         end, act.id)
@@ -283,7 +293,7 @@ function SkoobPopup:paintTo(bb, _ox, _oy)
     local foot = pending > 0
         and T(_("%1 update(s) queued offline"), tostring(pending))
         or formatSyncTime(self.link and self.link.synced_at or nil)
-    Canvas.centerText(bb, foot, ix, cy, iw, Theme.s(22), Theme.face("tiny"), pal.muted)
+    Canvas.centerText(bb, foot, ix, cy, iw, Theme.s(22), Theme.face("tiny"), pal.ink)
 end
 
 function SkoobPopup:onTapPopup(_arg, ges)

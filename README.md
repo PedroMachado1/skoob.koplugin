@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-KOReader-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Version](https://img.shields.io/badge/version-2.5.0-black.svg)
+![Version](https://img.shields.io/badge/version-2.6.0-black.svg)
 
 > **Disclaimer / Aviso:** Unofficial community plugin. Not affiliated with, endorsed by, or sponsored by Skoob.
 > Plugin comunitário não oficial. Sem vínculo, endosso ou patrocínio do Skoob.
@@ -23,8 +23,11 @@ A minimal, high-contrast **KOReader** plugin to sync reading progress, bookshelf
 | :---: | :---: | :---: | :---: |
 | ![Book Details](assets/screenshots/book-details.jpg) | ![Profile and Annual Goal](assets/screenshots/profile-goal.jpg) | ![Offline Queue](assets/screenshots/queue.jpg) | ![KOReader Menu](assets/screenshots/menu.jpg) |
 
-### Highlights (v2.5.0)
+### Highlights (v2.6.0)
 
+- **Reuse Skoob metadata & cover (`skoob_metadata.lua`):** apply title/subtitle, authors, synopsis, publisher, year, ISBN, genres/language, and cover from the linked Skoob edition straight to KOReader's sidecar (`custom_metadata.lua` + `cover.<ext>`) without altering the original file or its hash. Configurable mode (**Ask** / **Always** / **Never**), manual **Update metadata** and **Restore originals** with automatic backup of previous custom metadata/covers.
+- **Auto-promote `Want to read` on sync (`skoob_sync.lua`):** syncing progress on a book in your **Want to read** shelf (online or from the offline queue) automatically moves it to **Reading** so Skoob accepts the update instead of returning HTTP 404.
+- **Refined e-ink legibility & popup feedback:** higher contrast on Book Details metadata and Reader Popup sync footer, white-to-black Sync button feedback, notifications always rendered above the popup, and accurate estimated reading hours.
 - **Optional Z-Library integration (`skoob_zlibrary.lua`):** disabled by default; adds a **Download** button on Book Details (dimmed when off, prompts to enable or install `zlibrary.koplugin`). Supports **Search results** (default) and **Auto-download** modes, searching ISBN first with `title + author` fallback and reusing Z-Library's filters, session, and pagination.
 - **Enriched Book Details:** larger cover, fixed Skoob 5.7.1 synopsis (`details.about.description`), community rating card (average, stars, total ratings, 5★–1★ distribution), and estimated reading time alongside publisher/ISBN.
 - **Redesigned Profile & Goal:** circular masked avatar (no corner bleed), cleaner high-contrast editorial layout, yearly **Ratings** / **Reviews** counts, and top 3 **Most read genres**.
@@ -77,8 +80,11 @@ zip -r skoob.koplugin.zip skoob.koplugin -x "*.DS_Store"
 
 Plugin minimalista e fluido (inspirado na filosofia **ZenLabs / ZenOS / ZenPM**) para sincronizar progresso de leitura, status da estante, avaliações, comentários e acompanhar sua **Meta Anual** do **Skoob** diretamente no **KOReader**.
 
-### Destaques da v2.5.0
+### Destaques da v2.6.0
 
+- **Reaproveitar metadados e capa do Skoob (`skoob_metadata.lua`):** aplica título/subtítulo, autor, sinopse, editora, ano, ISBN, gêneros/idioma e capa da edição vinculada direto no sidecar do KOReader (`custom_metadata.lua` + `cover.<ext>`), sem alterar o arquivo original nem o hash. Modo configurável (**Perguntar** / **Sempre** / **Nunca**), botões **Atualizar metadados** e **Restaurar originais** nos Detalhes do Livro com backup automático de metadados/capa anteriores.
+- **Promoção automática de “Quero ler” ao sincronizar (`skoob_sync.lua`):** ao sincronizar progresso de um livro na estante **Quero ler** (ao vivo ou na fila offline), o plugin move automaticamente para **Lendo**, evitando erro HTTP 404.
+- **Mais contraste no e-ink e feedback no popup:** maior contraste nos metadados dos Detalhes do Livro e no rodapé de sincronização do popup, botão **Sincronizar** branco que fica preto durante o envio, avisos sempre por cima do popup e tempo estimado em horas corrigido.
 - **Integração opcional com Z-Library (`skoob_zlibrary.lua`):** desativada por padrão; exibe o botão **Baixar** nos Detalhes do Livro (apagado quando desligada, pergunta se deseja ativar ou avisa para instalar o `zlibrary.koplugin`). Suporta os modos **Abrir busca** (padrão) e **Download automático**, buscando por ISBN com fallback para `título + autor` e reaproveitando filtros, sessão e paginação do Z-Library.
 - **Detalhes do Livro aprimorados:** capa maior, sinopse corrigida para o formato `SectionResponse` do Skoob 5.7.1 (`details.about.description`), card de avaliação geral (média, estrelas, total e distribuição 5★–1★) e tempo estimado de leitura junto à editora/ISBN.
 - **Perfil e Meta reformulados:** avatar circular com recorte real (sem vazar nos cantos), layout editorial de alto contraste, contagem anual de **Avaliações** / **Resenhas** e **Gêneros mais lidos** (top 3).

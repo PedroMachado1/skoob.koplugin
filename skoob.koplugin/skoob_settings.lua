@@ -11,6 +11,7 @@ local DEFAULT_PROGRESS_MODE = "pages"
 local DEFAULT_SYNC_INTERVAL_MINUTES = 15
 local DEFAULT_PAGES_BEFORE_PUSH = 20
 local DEFAULT_ZLIBRARY_MODE = "search"
+local DEFAULT_METADATA_SYNC_MODE = "ask"
 
 local function generateDeviceId()
     math.randomseed(os.time() + math.floor((os.clock() or 0) * 100000))
@@ -202,6 +203,20 @@ function Settings:setZlibraryMode(mode)
     end
 end
 
+function Settings:metadataSyncMode()
+    local mode = self:get("metadata_sync_mode", DEFAULT_METADATA_SYNC_MODE)
+    if mode ~= "ask" and mode ~= "always" and mode ~= "never" then
+        return DEFAULT_METADATA_SYNC_MODE
+    end
+    return mode
+end
+
+function Settings:setMetadataSyncMode(mode)
+    if mode == "ask" or mode == "always" or mode == "never" then
+        self:set("metadata_sync_mode", mode)
+    end
+end
+
 function Settings:links()
     local links = self:get("links")
     if type(links) ~= "table" then
@@ -280,5 +295,6 @@ Settings.DEFAULT_PROGRESS_MODE = DEFAULT_PROGRESS_MODE
 Settings.DEFAULT_SYNC_INTERVAL_MINUTES = DEFAULT_SYNC_INTERVAL_MINUTES
 Settings.DEFAULT_PAGES_BEFORE_PUSH = DEFAULT_PAGES_BEFORE_PUSH
 Settings.DEFAULT_ZLIBRARY_MODE = DEFAULT_ZLIBRARY_MODE
+Settings.DEFAULT_METADATA_SYNC_MODE = DEFAULT_METADATA_SYNC_MODE
 
 return Settings

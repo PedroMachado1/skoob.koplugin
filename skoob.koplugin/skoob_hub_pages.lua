@@ -61,6 +61,15 @@ local function formatEstimatedReadingTime(pages)
     return T(_("~%1m"), tostring(math.max(1, minutes)))
 end
 
+local function looksLikeDate(text)
+    if type(text) ~= "string" then
+        return false
+    end
+    local trimmed = text:gsub("^%s+", ""):gsub("%s+$", "")
+    return trimmed:match("^%d%d/%d%d/%d%d%d%d$") ~= nil
+        or trimmed:match("^%d%d%d%d%-%d%d%-%d%d$") ~= nil
+end
+
 local function extractReadingTime(details, options, pages)
     local about = type(details) == "table" and type(details.about) == "table" and details.about or nil
     if about and type(about.items) == "table" then
@@ -68,7 +77,8 @@ local function extractReadingTime(details, options, pages)
             if type(item) == "table" then
                 local lbl = tostring(item.label or item.title or item.key or ""):lower()
                 local val = type(item.value) == "string" and item.value:gsub("^%s+", ""):gsub("%s+$", "") or ""
-                if val ~= "" and (lbl:find("tempo", 1, true) or lbl:find("reading", 1, true) or lbl:find("time", 1, true)) then
+                if val ~= "" and not looksLikeDate(val)
+                    and (lbl:find("tempo", 1, true) or lbl:find("estim", 1, true) or lbl:find("dura", 1, true) or lbl:find("reading", 1, true) or lbl:find("time", 1, true)) then
                     return { value = val, estimated = false }
                 end
             end
@@ -78,24 +88,11 @@ local function extractReadingTime(details, options, pages)
     local calc = type(options) == "table" and type(options.calculated_reading_time) == "table"
         and options.calculated_reading_time or nil
     if calc then
-        local main_lbl = type(calc.finish_pages_time_label) == "string" and calc.finish_pages_time_label or ""
-        if main_lbl ~= "" then
-            return { value = main_lbl, estimated = false }
-        end
-    end
-
-    local journey = type(details) == "table" and type(details.reading_journey) == "table"
-        and details.reading_journey or nil
-    if journey then
-        if type(journey.steps) == "table" then
-            for _i, step in ipairs(journey.steps) do
-                if type(step) == "table" and type(step.value) == "string" and step.value ~= "" then
-                    return { value = step.value, estimated = false }
-                end
+        for _i, key in ipairs({ "finish_pages_time_label", "total_time_label", "reading_time_label", "estimated_time" }) do
+            local val = type(calc[key]) == "string" and calc[key]:gsub("^%s+", ""):gsub("%s+$", "") or ""
+            if val ~= "" and not looksLikeDate(val) then
+                return { value = val, estimated = false }
             end
-        end
-        if type(journey.description) == "string" and journey.description ~= "" then
-            return { value = stripHtml(journey.description), estimated = false }
         end
     end
 
@@ -918,6 +915,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     local act_row_h = two_rows and (Theme.s(42) * 2 + m.gap_sm) or Theme.s(42)
 
     local primary_exists = (data.can_link and hub.on_detail_link) or (data.is_linked and hub.on_detail_sync)
+    local meta_row_exists = data.can_manage_metadata == true and (hub.on_detail_apply_metadata ~= nil or (data.metadata_applied and hub.on_detail_restore_metadata ~= nil))
     local rating_card_h = 0
     if community then
         local rows_h = math.min(5, #community.items) * Theme.s(18) + Theme.s(20)
@@ -947,6 +945,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
 
     local total_h = m.gap_sm + header_h + m.gap_md + act_row_h + m.gap_sm
     if primary_exists then total_h = total_h + Theme.s(46) + m.gap_md end
+    if meta_row_exists then total_h = total_h + Theme.s(40) + m.gap_md end
     if community then total_h = total_h + rating_card_h + m.gap_md end
     if #syn_lines > 0 then
         total_h = total_h + Theme.s(28) + (#syn_lines * syn_line_h) + (is_long and Theme.s(36) or 0) + m.gap_md
@@ -971,7 +970,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         local ty = cy
         ty = ty + Canvas.textBox(bb, title, tx, ty, tw, 3, Theme.s(25), Theme.face("heading"), pal.ink, { bold = true })
         if subtitle ~= "" and subtitle ~= title then
-            Canvas.vcenterText(bb, subtitle, tx, ty, tw, Theme.s(18), Theme.face("tiny"), pal.muted)
+            Canvas.vcenterText(bb, subtitle, tx, ty, tw, Theme.s(18), Theme.face("tiny"), pal.ink)
             ty = ty + Theme.s(19)
         end
         if author ~= "" then
@@ -983,15 +982,15 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
             ty = ty + Theme.s(21)
         end
         if publisher and tostring(publisher) ~= "" then
-            Canvas.vcenterText(bb, T(_("Publisher: %1"), tostring(publisher)), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.muted)
+            Canvas.vcenterText(bb, T(_("Publisher: %1"), tostring(publisher)), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.ink)
             ty = ty + Theme.s(19)
         end
         if isbn and tostring(isbn) ~= "" then
-            Canvas.vcenterText(bb, T(_("ISBN: %1"), tostring(isbn)), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.muted)
+            Canvas.vcenterText(bb, T(_("ISBN: %1"), tostring(isbn)), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.ink)
             ty = ty + Theme.s(19)
         end
         if reading_time then
-            Canvas.vcenterText(bb, T(_("Reading time: %1"), reading_time.value), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.muted)
+            Canvas.vcenterText(bb, T(_("Reading time: %1"), reading_time.value), tx, ty, tw, Theme.s(19), Theme.face("tiny"), pal.ink)
             ty = ty + Theme.s(19)
         end
         if status and status ~= "" and status ~= "none" then
@@ -1015,7 +1014,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         if data.progress_pct ~= nil then
             Canvas.progressBar(bb, tx, ty + Theme.s(2), tw, m.bar_h, data.progress_pct, pal.track, pal.fill)
             if data.progress_text then
-                Canvas.vcenterText(bb, data.progress_text, tx, ty + m.bar_h + Theme.s(4), tw, Theme.s(18), Theme.face("tiny"), pal.muted)
+                Canvas.vcenterText(bb, data.progress_text, tx, ty + m.bar_h + Theme.s(4), tw, Theme.s(18), Theme.face("tiny"), pal.ink)
             end
         end
     end
@@ -1078,6 +1077,51 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         cy = cy + m.gap_xs
     end
 
+    if meta_row_exists then
+        local mh = Theme.s(40)
+        local show_restore = data.metadata_applied and hub.on_detail_restore_metadata ~= nil
+        if cy + mh > y and cy < y + h then
+            if show_restore and hub.on_detail_apply_metadata ~= nil then
+                local mw = math.floor((inner_w - gap) / 2)
+                Canvas.pill(bb, px, cy, mw, mh, _("Update metadata"), {
+                    active = false,
+                    pal = pal,
+                    face = Theme.face("tiny"),
+                })
+                Canvas.hit(hub, px, cy, mw, mh, function()
+                    hub.on_detail_apply_metadata(details.edition_id and details or book)
+                end, "detail:apply_metadata")
+                Canvas.pill(bb, px + mw + gap, cy, inner_w - mw - gap, mh, _("Restore originals"), {
+                    active = false,
+                    pal = pal,
+                    face = Theme.face("tiny"),
+                })
+                Canvas.hit(hub, px + mw + gap, cy, inner_w - mw - gap, mh, function()
+                    hub.on_detail_restore_metadata(book)
+                end, "detail:restore_metadata")
+            elseif hub.on_detail_apply_metadata ~= nil then
+                Canvas.pill(bb, px, cy, inner_w, mh, _("Update metadata"), {
+                    active = false,
+                    pal = pal,
+                    face = Theme.face("small"),
+                })
+                Canvas.hit(hub, px, cy, inner_w, mh, function()
+                    hub.on_detail_apply_metadata(details.edition_id and details or book)
+                end, "detail:apply_metadata")
+            else
+                Canvas.pill(bb, px, cy, inner_w, mh, _("Restore originals"), {
+                    active = false,
+                    pal = pal,
+                    face = Theme.face("small"),
+                })
+                Canvas.hit(hub, px, cy, inner_w, mh, function()
+                    hub.on_detail_restore_metadata(book)
+                end, "detail:restore_metadata")
+            end
+        end
+        cy = cy + mh + m.gap_md
+    end
+
     if community then
         if cy + rating_card_h > y and cy < y + h then
             Canvas.box(bb, px, cy, inner_w, rating_card_h, {
@@ -1103,7 +1147,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
 
                 local bx = px + left_w + m.gap_sm + m.gap_md
                 local bw_total = math.max(Theme.s(80), px + inner_w - bx - m.gap_md)
-                local label_w = Theme.s(34)
+                local label_w = Theme.s(46)
                 local pct_w = Theme.s(42)
                 local bar_w = math.max(Theme.s(40), bw_total - label_w - pct_w - Theme.s(8))
                 local bar_row_h = Theme.s(18)

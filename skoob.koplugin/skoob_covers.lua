@@ -108,7 +108,18 @@ function Covers:downloadAvatar(user_id, photo_url)
     return self:downloadTo(dest, photo_url, "avatar_" .. tostring(user_id))
 end
 
-function Covers:download(edition_id, cover_url)
+function Covers:clearFailed(edition_id)
+    if edition_id == nil then
+        self.failed = {}
+        return
+    end
+    local path = self:pathFor(edition_id)
+    if path ~= nil then
+        self.failed[path] = nil
+    end
+end
+
+function Covers:download(edition_id, cover_url, force_retry)
     if not Covers.isAllowedUrl(cover_url) then
         return nil
     end
@@ -117,12 +128,15 @@ function Covers:download(edition_id, cover_url)
     if dest == nil then
         return nil
     end
-    return self:downloadTo(dest, cover_url, edition_id)
+    return self:downloadTo(dest, cover_url, edition_id, force_retry)
 end
 
-function Covers:downloadTo(dest, cover_url, log_id)
+function Covers:downloadTo(dest, cover_url, log_id, force_retry)
     if fileExists(dest) then
         return dest
+    end
+    if force_retry then
+        self.failed[dest] = nil
     end
     if self.failed[dest] then
         return nil
