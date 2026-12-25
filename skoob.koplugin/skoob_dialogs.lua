@@ -20,12 +20,15 @@ local function withLoading(text, fn)
             UIManager:forceRePaint()
         end)
     end
-    local ok, r1, r2, r3, r4 = pcall(fn)
-    UIManager:close(msg)
-    if not ok then
-        error(r1)
+    local function pack(...)
+        return { n = select("#", ...), ... }
     end
-    return r1, r2, r3, r4
+    local res = pack(pcall(fn))
+    UIManager:close(msg)
+    if not res[1] then
+        error(res[2], 0)
+    end
+    return unpack(res, 2, res.n)
 end
 
 local BaseSheet = InputContainer:extend({
@@ -181,6 +184,9 @@ function StatusPicker:draw(bb)
     local cy = self:drawShell(bb, x, y, w, h, _("Select reading status"), self.book_title, pal, m)
 
     for idx, item in ipairs(statuses) do
+        if cy + row_h > y + h then
+            break
+        end
         local is_active = item.key == self.current_status
         self:drawOptionRow(bb, x, cy, w, row_h, item.label, {
             icon = "status",
@@ -223,7 +229,7 @@ function RatingPicker:draw(bb)
             active = filled,
             pal = pal,
             bg = filled and (pal.is_color and pal.star or pal.button_bg) or pal.bg,
-            fg = filled and pal.button_text or pal.ink,
+            fg = filled and (pal.star_fg or pal.button_text) or pal.ink,
             border = filled and (pal.is_color and pal.star or pal.button_bg) or pal.border,
             face = Theme.face("small"),
             bold = true,
@@ -339,6 +345,9 @@ function ListChoiceSheet:drawList(bb, title, items, active_key, key_field, icon_
     local cy = self:drawShell(bb, x, y, w, h, title, nil, pal, m)
 
     for idx, item in ipairs(list) do
+        if cy + row_h > y + h then
+            break
+        end
         local key = item[key_field or "key"]
         local is_active = key == active_key
         self:drawOptionRow(bb, x, cy, w, row_h, item.label, {
@@ -381,6 +390,9 @@ function ActionsSheet:draw(bb)
     local cy = self:drawShell(bb, x, y, w, h, self.title or "Skoob", nil, pal, m)
 
     for idx, act in ipairs(actions) do
+        if cy + row_h > y + h then
+            break
+        end
         self:drawOptionRow(bb, x, cy, w, row_h, act.label, {
             icon = act.icon,
             active = false,

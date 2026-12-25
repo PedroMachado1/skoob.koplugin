@@ -24,7 +24,30 @@ local VALID_QUOTE_COLORS = {
     ["#536471"] = true,
 }
 
+local function randomBytes(n)
+    local fh = io.open("/dev/urandom", "rb")
+    if fh ~= nil then
+        local data = fh:read(n)
+        fh:close()
+        if type(data) == "string" and #data == n then
+            return data
+        end
+    end
+    return nil
+end
+
 local function generateDeviceId()
+    local rnd = randomBytes(16)
+    if rnd then
+        local b = { rnd:byte(1, 16) }
+        b[7] = (b[7] % 16) + 0x40
+        b[9] = (b[9] % 64) + 0x80
+        return string.format(
+            "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+            b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+            b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]
+        )
+    end
     math.randomseed(os.time() + math.floor((os.clock() or 0) * 100000))
     local function hex(n)
         local t = {}
@@ -76,20 +99,59 @@ function Settings:refreshToken()
     return self:get("refresh_token")
 end
 
-function Settings:setTokens(access_token, refresh_token, user_id)
-    self:set("access_token", access_token)
-    if refresh_token ~= nil and refresh_token ~= "" then
-        self:set("refresh_token", refresh_token)
-    end
-    if user_id ~= nil and user_id ~= "" then
-        local user = self:get("user", {})
-        user.id = tostring(user_id)
-        self:set("user", user)
+function Settings:setRaw(key, value)
+    self.store:saveSetting(key, value)
+end
+
+function Settings:flush()
+    if type(self.store.flush) == "function" then
+        self.store:flush()
     end
 end
 
+function Settings:clearAccountData()
+    self:setRaw("user", nil)
+    self:setRaw("stats_cache", nil)
+    self:setRaw("unreachable_until", nil)
+    self:setRaw("outbox", nil)
+    self:setRaw("links", nil)
+    self:setRaw("busy", nil)
+    self:flush()
+end
+
+function Settings:setTokens(access_token, refresh_token, user_id)
+    local raw_user = self:get("user")
+    local user = type(raw_user) == "table" and raw_user or {}
+    local prev_id = (user.id ~= nil and user.id ~= "") and tostring(user.id) or nil
+    local next_id = (user_id ~= nil and user_id ~= "") and tostring(user_id) or nil
+
+    if prev_id ~= nil and next_id ~= nil and prev_id ~= next_id then
+        self:setRaw("stats_cache", nil)
+        self:setRaw("unreachable_until", nil)
+        self:setRaw("outbox", nil)
+        self:setRaw("links", nil)
+        self:setRaw("busy", nil)
+        user = { id = next_id }
+    elseif next_id ~= nil then
+        user.id = next_id
+    end
+
+    self:setRaw("access_token", access_token)
+    if refresh_token ~= nil and refresh_token ~= "" then
+        self:setRaw("refresh_token", refresh_token)
+    end
+    if next_id ~= nil then
+        self:setRaw("user", user)
+    end
+    self:flush()
+end
+
 function Settings:user()
-    return self:get("user")
+    local u = self:get("user")
+    if type(u) ~= "table" then
+        return nil
+    end
+    return u
 end
 
 function Settings:setUser(user)
@@ -103,15 +165,18 @@ function Settings:isConnected()
 end
 
 function Settings:disconnect()
-    self:set("access_token", nil)
-    self:set("refresh_token", nil)
-    self:set("user", nil)
-    self:set("stats_cache", nil)
-    self:set("unreachable_until", nil)
-    self:set("outbox", nil)
-    self:set("links", nil)
-    self:set("busy", nil)
-    self:clearSavedLogin()
+    self:setRaw("access_token", nil)
+    self:setRaw("refresh_token", nil)
+    self:setRaw("user", nil)
+    self:setRaw("stats_cache", nil)
+    self:setRaw("unreachable_until", nil)
+    self:setRaw("outbox", nil)
+    self:setRaw("links", nil)
+    self:setRaw("busy", nil)
+    self:setRaw("remember_login", false)
+    self:setRaw("saved_email", nil)
+    self:setRaw("saved_password", nil)
+    self:flush()
 end
 
 function Settings:savedLogin()
@@ -175,15 +240,26 @@ function Settings:toggle(key, fallback)
 end
 
 function Settings:syncIntervalMinutes()
-    return self:get("sync_interval_minutes", DEFAULT_SYNC_INTERVAL_MINUTES)
+    local n = tonumber(self:get("sync_interval_minutes", DEFAULT_SYNC_INTERVAL_MINUTES))
+    if n == nil or n < 0 then
+        return DEFAULT_SYNC_INTERVAL_MINUTES
+    end
+    return n
 end
 
 function Settings:setSyncIntervalMinutes(minutes)
-    self:set("sync_interval_minutes", minutes)
+    local n = tonumber(minutes)
+    if n ~= nil and n >= 0 then
+        self:set("sync_interval_minutes", n)
+    end
 end
 
 function Settings:pagesBeforePush()
-    return self:get("pages_before_push", DEFAULT_PAGES_BEFORE_PUSH)
+    local n = tonumber(self:get("pages_before_push", DEFAULT_PAGES_BEFORE_PUSH))
+    if n == nil or n < 1 then
+        return DEFAULT_PAGES_BEFORE_PUSH
+    end
+    return math.floor(n)
 end
 
 function Settings:shelfView()
@@ -264,6 +340,20 @@ function Settings:setLink(digest, link)
     local links = self:links()
     links[digest] = link
     self:set("links", links)
+    if link == nil then
+        local queue = self:outbox()
+        if #queue > 0 then
+            local filtered = {}
+            for _i, entry in ipairs(queue) do
+                if type(entry) == "table" and entry.digest ~= digest then
+                    filtered[#filtered + 1] = entry
+                end
+            end
+            if #filtered ~= #queue then
+                self:set("outbox", filtered)
+            end
+        end
+    end
 end
 
 function Settings:outbox()
@@ -294,7 +384,12 @@ function Settings:isUnreachable(now)
     if until_ts <= 0 then
         return false
     end
-    return (now or os.time()) < until_ts
+    local current = now or os.time()
+    if until_ts - current > 600 then
+        self:clearUnreachable()
+        return false
+    end
+    return current < until_ts
 end
 
 function Settings:markBusy(label)

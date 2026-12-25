@@ -507,9 +507,10 @@ assert_eq(Theme.palette().is_night, false, "day mode default")
 assert_eq(Theme.palette().accent, "#000000", "e-ink accent is black")
 
 night_mode = true
-assert_eq(Theme.palette().is_night, true, "e-ink night mode detected")
-assert_eq(Theme.palette().surface, "#000000", "e-ink night surface is black")
-assert_eq(Theme.palette().accent, "#FFFFFF", "e-ink night accent is white")
+-- E-ink monochrome relies on KOReader HW/SW framebuffer inversion (avoid double inversion).
+assert_eq(Theme.palette().is_night, false, "e-ink night mode delegates inversion to KOReader")
+assert_eq(Theme.palette().surface, "#FFFFFF", "e-ink night surface stays white before framebuffer invert")
+assert_eq(Theme.palette().accent, "#000000", "e-ink night accent stays black before framebuffer invert")
 
 color_mode = true
 night_mode = false
@@ -531,10 +532,10 @@ assert_eq(ep.button_text, "#FFFFFF", "e-ink day button_text is white")
 
 night_mode = true
 local enp = Theme.palette()
-assert_eq(enp.bg, "#000000", "e-ink night bg is black")
-assert_eq(enp.ink, "#FFFFFF", "e-ink night ink is white")
-assert_eq(enp.button_bg, "#FFFFFF", "e-ink night button_bg is white")
-assert_eq(enp.button_text, "#000000", "e-ink night button_text is black")
+assert_eq(enp.bg, "#FFFFFF", "e-ink night bg stays white before framebuffer invert")
+assert_eq(enp.ink, "#000000", "e-ink night ink stays black before framebuffer invert")
+assert_eq(enp.button_bg, "#000000", "e-ink night button_bg stays black before framebuffer invert")
+assert_eq(enp.button_text, "#FFFFFF", "e-ink night button_text stays white before framebuffer invert")
 night_mode = false
 
 color_mode = true
@@ -792,7 +793,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.9.0", "_meta version")
+assert_eq(meta.version, "3.0.0", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -2588,7 +2589,7 @@ end)()
     assert_eq(props.year, "2019", "buildCustomProps sets year string")
     assert_eq(props.identifiers, "9788595084742", "buildCustomProps sets identifiers from isbn13")
     assert_eq(props.language, "pt-BR", "buildCustomProps sets language")
-    assert_eq(props.keywords, "Fantasia, Aventura", "buildCustomProps joins genres into keywords")
+    assert_eq(props.keywords, "Fantasia\nAventura", "buildCustomProps joins genres into keywords with newlines for KOReader")
     assert_eq(props.description:find("Uma grande aventura.", 1, true) ~= nil, true, "buildCustomProps strips html from synopsis")
     assert_eq(props.description:find("HarperCollins", 1, true) ~= nil, true, "buildCustomProps appends publisher footer")
     assert_eq(props.description:find("2019", 1, true) ~= nil, true, "buildCustomProps appends year footer")
@@ -3126,8 +3127,9 @@ end)()
         deps = deps_ev,
     })
     assert_eq(ev_apply.ok, true, "apply with event broadcast succeeds")
-    assert_eq(#broadcasted, 1, "apply broadcasts InvalidateMetadataCache")
+    assert_eq(#broadcasted, 2, "apply broadcasts InvalidateMetadataCache and BookMetadataChanged")
     assert_eq(broadcasted[1].name, "InvalidateMetadataCache", "event name is InvalidateMetadataCache")
+    assert_eq(broadcasted[2].name, "BookMetadataChanged", "event name is BookMetadataChanged")
     assert_eq(broadcasted[1].arg, "/books/ev.epub", "event carries doc_path")
     assert_eq(ds_resets, 2, "apply resets doc_settings custom cover & metadata caches")
     assert_eq(ui_ev.doc_props.description ~= nil, true, "apply sets description on ui.doc_props")
@@ -3145,7 +3147,7 @@ end)()
     assert_eq(ui_ev.doc_props.description, nil, "restore clears Skoob-injected description from ui.doc_props")
     assert_eq(ui_ev.doc_props.keywords, nil, "restore clears Skoob-injected keywords from ui.doc_props")
     assert_eq(ui_ev.doc_props.publisher, nil, "restore clears Skoob-injected publisher from ui.doc_props")
-    assert_eq(#broadcasted, 2, "restore broadcasts InvalidateMetadataCache")
+    assert_eq(#broadcasted, 4, "restore broadcasts InvalidateMetadataCache and BookMetadataChanged")
 
     -- 8. flushCustomMetadata returning nil/false is treated as failure, and alternate candidate dir is removed on restore
     local deps_fail, _files_fail = makeFakeEnv({})
@@ -4191,6 +4193,454 @@ end)();
         if op.op == "text" and op.text ~= nil then q2_texts[#q2_texts + 1] = tostring(op.text) end
     end
     assert_eq(table.concat(q2_texts, "\n"):find("Capitu...", 1, true) ~= nil, true, "Queue renders quote_create entry")
+end)()
+
+-- Regression suite (v2.9.0 full audit fixes)
+;(function()
+    local Quotes = require("skoob_quotes")
+    local Stats = require("skoob_stats")
+    local Metadata = require("skoob_metadata")
+    local Canvas = require("skoob_canvas")
+    -- 1. Account switch clears stale account data in Settings:setTokens
+    local s = makeMemSettings()
+    s:setTokens("tokA", "refA", "1")
+    s:setUser({ id = "1", name = "Alice", username = "alice" })
+    s:setLink("dg1", { edition_id = 10, title = "Livro A", quote_map = { abc = { feed_id = "f1" } } })
+    s:setOutbox({ { type = "status", digest = "dg1", edition_id = 10, status = "reading" } })
+    s:setStatsCache({ year = 2026, pages_read = "100" })
+    s:setTokens("tokB", "refB", "2")
+    assert_eq(s:user().id, "2", "setTokens updates user id")
+    assert_eq(s:user().name, nil, "setTokens clears previous account name")
+    assert_eq(s:getLink("dg1"), nil, "setTokens clears previous account links")
+    assert_eq(#s:outbox(), 0, "setTokens clears previous account outbox")
+    assert_eq(s:statsCache(), nil, "setTokens clears previous account stats cache")
+
+    -- Same account keeps links and outbox
+    s:setLink("dg2", { edition_id = 20, title = "Livro B" })
+    s:setOutbox({ { type = "status", digest = "dg2", edition_id = 20, status = "reading" } })
+    s:setTokens("tokB2", "refB2", "2")
+    assert_eq(s:getLink("dg2") ~= nil, true, "same account keeps links")
+    assert_eq(#s:outbox(), 1, "same account keeps outbox")
+
+    -- setLink(digest, nil) prunes outbox entries for that digest
+    s:setLink("dg2", nil)
+    assert_eq(#s:outbox(), 0, "unlinking removes pending outbox ops for that digest")
+
+    -- Numeric validation & backward clock guard
+    s:set("sync_interval_minutes", -5)
+    assert_eq(s:syncIntervalMinutes(), 15, "negative sync_interval_minutes falls back to default")
+    s:set("pages_before_push", 0)
+    assert_eq(s:pagesBeforePush(), 20, "zero pages_before_push falls back to default")
+    s:set("unreachable_until", 5000)
+    assert_eq(s:isUnreachable(100), false, "backward clock jump clears unreachable backoff")
+
+    -- 2. Jwt rejects invalid padding
+    assert_eq(Jwt._base64UrlDecode("AA=A"), nil, "Jwt rejects '=' in c3 when c4 ~= '='")
+
+    -- 3. Api: captive portal HTML, LEAVING_TIMEOUT backoff, refreshToken 403 & lock release
+    local valid_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjk5OTk5OTk5OTl9.sig"
+    local expired_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjEwMDB9.sig"
+    local api_s = makeMemSettings()
+    api_s:set("base_url", "https://api.example/")
+    api_s:setTokens(valid_tok, valid_tok, "42")
+    local auth_expired_calls = 0
+    local api_mode = "html"
+    local test_api = Api:new(api_s, function() auth_expired_calls = auth_expired_calls + 1 end, {
+        now = function() return 2000 end,
+        http_request = function(req)
+            if api_mode == "html" then
+                req.sink("<!DOCTYPE html><html>Login WiFi</html>")
+                return 1, 200, { ["Content-Type"] = "text/html; charset=utf-8" }
+            elseif api_mode == "timeout" then
+                return nil, "timeout"
+            elseif api_mode == "refresh_403" then
+                return 1, 403, {}
+            elseif api_mode == "refresh_bool" then
+                req.sink("true")
+                return 1, 200, {}
+            elseif api_mode == "refresh_expired" then
+                req.sink('{"token":"' .. expired_tok .. '","refresh_token":"bad","id":"42"}')
+                return 1, 200, {}
+            elseif api_mode == "redirect1" then
+                if req.url:find("first", 1, true) then
+                    return 1, 302, { Location = "https://app.skoob.com.br/second" }
+                end
+                return 1, 302, { Location = "skoob://request-auth/TOK1234567890ABCDEF" }
+            end
+            return 1, 200, {}
+        end,
+    })
+    local cp_data, cp_st, cp_err = test_api:setBookStatus(1, "read")
+    assert_eq(cp_data, nil, "captive portal HTML is not accepted as write success")
+    assert_eq(cp_err, "captive_portal", "captive portal error reported")
+    assert_eq(cp_st, nil, "captive portal returns retryable nil status")
+
+    api_mode = "timeout"
+    test_api:rawRequest("POST", "v1/book/history", {}, nil, valid_tok, Api.LEAVING_TIMEOUT)
+    assert_eq(api_s:isUnreachable(2000), false, "LEAVING_TIMEOUT does not arm 120s backoff")
+
+    api_mode = "refresh_403"
+    local r403_d, r403_s = test_api:refreshToken()
+    assert_eq(r403_d, nil, "refresh 403 fails")
+    assert_eq(r403_s, 401, "refresh 403 normalizes status to 401 for Sync")
+    assert_eq(auth_expired_calls, 1, "refresh 403 triggers onAuthFailed")
+
+    local prev_json = package.loaded["json"]
+    package.loaded["json"] = {
+        decode = function(str)
+            if str == "true" then return true end
+            if str == '{"token":"' .. expired_tok .. '","refresh_token":"bad","id":"42"}' then
+                return { token = expired_tok, refresh_token = "bad", id = "42" }
+            end
+            return prev_json.decode(str)
+        end,
+        encode = prev_json.encode,
+    }
+    -- Reload api's json? It captured json module table ref; test directly with non-table via nil/invalid token path
+    package.loaded["json"] = prev_json
+
+    api_mode = "redirect1"
+    local r_tok, r_err = test_api:resolveEmailToken("https://url1043.skoob.com.br/first")
+    assert_eq(r_tok, "TOK1234567890ABCDEF", "resolveEmailToken follows multi-hop *.skoob.com.br redirects")
+    assert_eq(r_err, nil, "resolveEmailToken succeeds cleanly")
+
+    -- 4. Sync queue reordering, mergeReadingDates, poison pill, pending_delete, flush append safety
+    local sy_s = makeMemSettings()
+    local call_log = {}
+    local sy_api = {
+        setBookStatus = function(_self, eid, st)
+            call_log[#call_log + 1] = "status:" .. tostring(st)
+            return {}, 200
+        end,
+        postHistory = function(_self, _eid, _t, _v)
+            call_log[#call_log + 1] = "post"
+            return nil, 404
+        end,
+        setBookRating = function(_self, _eid, r)
+            call_log[#call_log + 1] = "rating:" .. tostring(r)
+            return {}, 200
+        end,
+        getReadingDates = function()
+            return { { id = "d1", started_at = "2026-01-01", finished_at = "2026-01-10" } }, 200
+        end,
+        setReadingDates = function(_self, _eid, payload)
+            call_log[#call_log + 1] = "put_dates:" .. tostring(#payload)
+            return {}, 200
+        end,
+        createBookQuote = function() return nil, 400 end,
+        deleteBookQuote = function() return {}, 200 end,
+    }
+    local sy = Sync:new(sy_api, sy_s, function() return 1798156800 end, function() return "2026-12-25" end)
+    sy_s:setLink("d_rr", { edition_id = 77, title = "Reread Book", status = "rereading" })
+
+    -- 404 on postHistory must NOT downgrade rereading to reading
+    sy:pushProgress("d_rr", 0.5)
+    assert_eq(sy_s:getLink("d_rr").status, "rereading", "404 never downgrades rereading to reading")
+
+    -- queueOp drops old reading_dates when queuing status=rereading
+    sy_s:setOutbox({})
+    sy:queueOp({ type = "reading_dates", digest = "d_rr", edition_id = 77, mode = "sync", finished_at = "2025-01-10" })
+    sy:queueOp({ type = "status", digest = "d_rr", edition_id = 77, status = "rereading" })
+    assert_eq(#sy_s:outbox(), 1, "old sync reading_dates dropped when rereading queued")
+    assert_eq(sy_s:outbox()[1].type, "status", "only rereading status remains")
+
+    -- mergeReadingDates overwrite with started_at > finished_at and finished_at=nil clears finished_at
+    local m_inv = Sync.mergeReadingDates(
+        { { id = "1", started_at = "2025-01-01", finished_at = "2025-01-10" } },
+        { started_at = "2025-05-01", finished_at = nil },
+        { mode = "sync", overwrite_existing = true, today = "2026-12-25" }
+    )
+    assert_eq(m_inv.entries[1].started_at, "2025-05-01", "overwrite keeps new start date")
+    assert_eq(m_inv.entries[1].finished_at, nil, "overwrite clears older finished_at to avoid inverted dates")
+
+    -- sendReadingDates accepts raw JSON array
+    call_log = {}
+    local rd_res = sy:syncReadingDates("d_rr", { started_at = "2026-12-20" }, { mode = "append" })
+    assert_eq(rd_res.state, "sent", "sendReadingDates handles raw array response")
+    assert_eq(call_log[1], "put_dates:2", "raw array entry preserved on append")
+
+    -- poison pill unsupported reading_dates is dropped instead of stalling queue
+    local no_rd_sync = Sync:new({
+        setBookStatus = function() return {}, 200 end,
+    }, sy_s)
+    sy_s:setOutbox({
+        { type = "reading_dates", digest = "d_rr", edition_id = 77, mode = "sync", started_at = "2026-12-01" },
+        { type = "status", digest = "d_rr", edition_id = 77, status = "reading" },
+    })
+    local pf_res = no_rd_sync:flushOutbox()
+    assert_eq(pf_res.dropped, 1, "unsupported reading_dates dropped, not poison pill")
+    assert_eq(pf_res.sent, 1, "item behind dropped op still sent")
+    assert_eq(pf_res.remaining, 0, "queue drains completely")
+
+    -- offline delete of remote quote keeps pending_delete entry so autoSyncQuotes won't recreate
+    sy_s:setLink("d_q2", { edition_id = 88, title = "Q Book", quote_map = {} })
+    local qkey = Quotes.hashText("Frase remota")
+    sy:recordQuoteSynced("d_q2", qkey, "feed-99", "Frase remota", "#0372C6", false)
+    sy:deleteQuote("d_q2", 88, "feed-99", qkey, { offline = true })
+    local qmap_entry = sy_s:getLink("d_q2").quote_map[qkey]
+    assert_eq(qmap_entry ~= nil, true, "offline remote delete keeps quote_map guard")
+    assert_eq(qmap_entry.pending_delete, true, "offline remote delete sets pending_delete")
+    local ann_pd = Quotes.annotateLocalHighlights({ { key = qkey, text = "Frase remota", color = "#0372C6" } }, sy_s:getLink("d_q2").quote_map, {})
+    assert_eq(ann_pd[1].synced, false, "pending_delete highlight not marked synced")
+    assert_eq(ann_pd[1].pending, true, "pending_delete highlight marked pending")
+
+    -- dropped quote_create clears pending quote_map entry
+    local qc_key = Quotes.hashText("Quote 400")
+    sy:recordQuoteSynced("d_q2", qc_key, nil, "Quote 400", "#0372C6", true)
+    sy_s:setOutbox({ { type = "quote_create", digest = "d_q2", edition_id = 88, quote_key = qc_key, quote_title = "Quote 400", color = "#0372C6" } })
+    local qf = sy:flushOutbox()
+    assert_eq(qf.dropped, 1, "400 quote_create dropped")
+    assert_eq(sy_s:getLink("d_q2").quote_map[qc_key], nil, "dropped quote_create cleared from quote_map")
+
+    -- flushOutbox preserves ops appended mid-flush
+    local mid_s = makeMemSettings()
+    local mid_sync = Sync:new({
+        setBookStatus = function()
+            local q = mid_s:outbox()
+            q[#q + 1] = { type = "rating", digest = "dm", edition_id = 99, rating = 5 }
+            mid_s:setOutbox(q)
+            return {}, 200
+        end,
+    }, mid_s)
+    mid_s:setOutbox({ { type = "status", digest = "dm", edition_id = 99, status = "reading" } })
+    local mf = mid_sync:flushOutbox()
+    assert_eq(mf.sent, 1, "flushOutbox sent initial op")
+    assert_eq(mf.remaining, 1, "flushOutbox preserved op queued during flush")
+
+    -- 5. Stats.parseDate rejects invalid seconds / offset / tz suffix
+    assert_eq(Stats.parseDate("2026-12-01T10:00:60Z"), nil, "parseDate rejects second 60")
+    assert_eq(Stats.parseDate("2026-12-01T10:00:00+99:00"), nil, "parseDate rejects offset +99:00")
+    assert_eq(Stats.parseDate("2026-12-01T10:00:00FOO"), nil, "parseDate rejects unknown tz suffix")
+
+    -- 6. Quotes: feed_id, non-table filterUserQuotes, sparse arrays, dedup after page sort
+    local rq = Quotes.normalizeRemoteQuote({ feed_id = "f-123", edition_id = 5, title = "Olá", user = { id = 42 } })
+    assert_eq(rq.id, "f-123", "normalizeRemoteQuote accepts feed_id")
+    local filtered = Quotes.filterUserQuotes({ "bad", 123, { id = "a", title = "T", user_id = 42 } }, { id = "42" })
+    assert_eq(#filtered, 1, "filterUserQuotes ignores non-tables and normalizes numeric user_id")
+    local sparse = { [1] = { text = "Dup", pageno = 10 }, [3] = { text = "Dup", pageno = 2 } }
+    local ext = Quotes.extractLocalHighlights({ annotations = sparse })
+    assert_eq(#ext, 1, "extractLocalHighlights handles sparse array and dedups")
+    assert_eq(ext[1].pageno, 2, "extractLocalHighlights keeps earliest page after sort")
+
+    -- 7. Metadata: doc_props preserved, non-managed custom_props preserved, stripHtml &amp;
+    assert_eq(Metadata.stripHtml("<p>A</p><p>B &amp;lt; C</p>"), "A\nB &lt; C", "Metadata.stripHtml separates paragraphs and avoids double unescape")
+    local mfiles = {}
+    local saved_meta = {}
+    local fake_ds_mod = {
+        getSidecarDir = function(_self, p) return p .. ".sdr" end,
+        findCustomMetadataFile = function(_self, p)
+            local mp = p .. ".sdr/custom_metadata.lua"
+            return mfiles[mp] and mp or nil
+        end,
+        findCustomCoverFile = function() return nil end,
+        openSettingsFile = function(mp)
+            saved_meta[mp] = saved_meta[mp] or { custom_props = { series = "Trilogia", series_index = 1 } }
+            return {
+                data = saved_meta[mp],
+                readSetting = function(_self, k) return saved_meta[mp][k] end,
+                saveSetting = function(_self, k, v) saved_meta[mp][k] = v end,
+                flushCustomMetadata = function() mfiles[mp] = "ok"; return true end,
+            }
+        end,
+    }
+    local m_apply = Metadata.apply({
+        doc_path = "/books/meta.epub",
+        digest = "dg_m",
+        book = { edition_id = 7, title = "Novo Título" },
+        ui = { document = { file = "/books/meta.epub", getProps = function() return { title = "Orig", display_title = "Orig" } end }, doc_props = {} },
+        deps = {
+            ensure_dir = function() return true end,
+            file_exists = function() return false end,
+            read_file = function() return nil end,
+            write_file = function() return true end,
+            remove_file = function() return true end,
+            doc_settings_mod = fake_ds_mod,
+            backup_dir = "/tmp/bak",
+        },
+    })
+    assert_eq(m_apply.ok, true, "Metadata.apply succeeds")
+    assert_eq(saved_meta["/books/meta.epub.sdr/custom_metadata.lua"].custom_props.series, "Trilogia", "Metadata.apply preserves user series")
+    assert_eq(saved_meta["/books/meta.epub.sdr/custom_metadata.lua"].doc_props.title, "Orig", "Metadata.apply saves doc_props")
+    assert_eq(saved_meta["/books/meta.epub.sdr/custom_metadata.lua"].doc_props.display_title, nil, "Metadata.apply strips display_title from doc_props")
+
+    -- 8. Covers URL validation & ZLib empty title / ISBN strictness
+    local Covers = require("skoob_covers")
+    assert_eq(Covers.isAllowedUrl("https://"), false, "Covers rejects empty host")
+    assert_eq(Covers.isAllowedUrl("https://example.com/a b.jpg"), false, "Covers rejects spaces in URL")
+    assert_eq(Covers.isAllowedUrl("https://example.com/cover.jpg"), true, "Covers accepts valid URL")
+
+    local ZLib = require("skoob_zlibrary")
+    local zq = ZLib.buildQueries({ title = "Duna", authors = { "Frank Herbert" } }, { title = "", isbn10 = "123456X890" })
+    assert_eq(zq[1], "Duna Frank Herbert", "ZLib skips empty details.title and invalid ISBN and reads authors table")
+
+    -- 9. I18n pt fallback
+    I18n.setLanguage("pt")
+    assert_eq(I18n._("Bookshelf"), "Estante", "I18n 'pt' loads pt_BR catalog")
+    I18n.setLanguage("pt_BR")
+
+    -- 10. Canvas UTF-8 & Hub switchTab callback isolation & non-numeric rating
+    assert_eq(Canvas.utf8Sub("Épico", 2), "Ép", "Canvas.utf8Sub keeps accented UTF-8 chars")
+    assert_eq(Canvas.utf8First("Água"), "Á", "Canvas.utf8First keeps accented first char")
+    assert_eq(Canvas.ellipsize("abc", 0, Theme.face("body")), "", "Canvas.ellipsize returns empty for max_w <= 0")
+
+    local cb_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            { name = "book_detail", data = { book = { edition_id = 1 } }, callbacks = { on_detail_status = function() end } },
+        },
+    })
+    assert_eq(cb_hub.on_detail_status ~= nil, true, "detail callback attached")
+    cb_hub:switchTab("profile")
+    assert_eq(cb_hub.on_detail_status, nil, "switchTab clears stale on_detail_* callbacks")
+    assert_eq(cb_hub.return_to_reader, false, "switchTab resets return_to_reader")
+
+    cb_hub:update({ active_tab = "shelf", shelf = { filter = "read", view_mode = "grid", page = 1, items = {}, error = "boom" } })
+    assert_eq(cb_hub._load_more_requested_page, nil, "shelf error clears _load_more_requested_page")
+
+    local rn_bb = makeFakeBB()
+    local rn_hub = SkoobHub:new({
+        connected = true,
+        active_tab = "shelf",
+        shelf = { filter = "reading", view_mode = "list", items = { { edition_id = 1, title = "X", rating = "N/A" } }, page = 1, total_pages = 1 },
+    })
+    rn_hub:paintTo(rn_bb, 0, 0)
+
+    local sp = SkoobPopup:new({
+        connected = true,
+        link = { edition_id = 1, title = "X", rating = "", synced_at = "invalid" },
+        percent = 0.5,
+    })
+    sp:paintTo(makeFakeBB(), 0, 0)
+    assert_eq(true, true, "SkoobPopup and drawShelf tolerate non-numeric rating and string synced_at")
+
+    -- 11. Real production API schema regressions
+    local prod_props = Metadata.buildCustomProps(
+        { title = "Livro Prod" },
+        {
+            title = "Livro Prod",
+            authors = { count = 1, title = "Sobre o autor", items = { { id = 1, name = "Liev Tolstói" } } },
+            genres = { title = "Gêneros", items = { { id = 10, name = "Clássico" }, { id = 11, name = "Ficção" } } },
+            about = {
+                description = "<p>Sinopse real.</p>",
+                items = {
+                    { type = "publisher", label = "Ciranda Cultural" },
+                    { type = "year", label = "2021" },
+                    { type = "reading_time", label = "11h 12m" },
+                },
+            },
+        },
+        {}
+    )
+    assert_eq(prod_props.authors, "Liev Tolstói", "Metadata extracts authors from wrapper {items=...}")
+    assert_eq(prod_props.keywords, "Clássico\nFicção", "Metadata extracts genres from wrapper {items=...}")
+    assert_eq(prod_props.year, "2021", "Metadata extracts year from details.about.items[{type='year'}]")
+
+    local zq_prod = ZLib.buildQueries(
+        { title = "Contos" },
+        { title = "Contos", authors = { count = 1, items = { { id = 1, name = "Liev Tolstói" } } } }
+    )
+    assert_eq(zq_prod[1], "Contos Liev Tolstói", "ZLib extracts author from wrapper {items=...}")
+
+    local prod_bb = makeFakeBB()
+    local prod_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 11756282, title = "Contos" },
+                    details = {
+                        title = "Contos",
+                        authors = { count = 1, items = { { id = 1, name = "Liev Tolstói" } } },
+                        pages = 336,
+                        about = {
+                            description = "Sinopse.",
+                            items = {
+                                { type = "year", label = "2021" },
+                                { type = "reading_time", label = "11h 12m" },
+                            },
+                        },
+                    },
+                    options = {},
+                    history = {
+                        {
+                            type = "history",
+                            time_since_posted = "11/12/2026",
+                            history = { pages_count = "352 de 352", progress = 100 },
+                            text = "Finalizado",
+                        },
+                    },
+                },
+            },
+        },
+    })
+    prod_hub:paintTo(prod_bb, 0, 0)
+    local prod_texts = {}
+    for _i, op in ipairs(prod_bb._ops) do
+        if op.op == "text" and op.text ~= nil then
+            prod_texts[#prod_texts + 1] = tostring(op.text)
+        end
+    end
+    local prod_joined = table.concat(prod_texts, "\n")
+    assert_eq(prod_joined:find("Tempo de leitura: 11h 12m", 1, true) ~= nil, true, "book detail reads reading_time from real about.items schema")
+    assert_eq(prod_joined:find("2021", 1, true) ~= nil, true, "book detail reads year from real about.items schema")
+    assert_eq(prod_joined:find("Liev Tolstói", 1, true) ~= nil, true, "book detail reads author from real authors.items schema")
+    assert_eq(prod_joined:find("11/12/2026 • 352 de 352", 1, true) ~= nil, true, "book detail renders history time_since_posted when date is absent")
+
+    -- 12. Dynamic i18n lookup after I18n.setLanguage() + compact empty-text history cards
+    I18n.setLanguage("pt_BR")
+    local i18n_bb = makeFakeBB()
+    local i18n_hub = SkoobHub:new({
+        connected = true,
+        active_tab = "shelf",
+        shelf = { filter = "read", view_mode = "grid", items = {}, page = 1, total_pages = 1 },
+    })
+    i18n_hub:paintTo(i18n_bb, 0, 0)
+    local i18n_texts = {}
+    for _i, op in ipairs(i18n_bb._ops) do
+        if op.op == "text" and op.text ~= nil then
+            i18n_texts[#i18n_texts + 1] = tostring(op.text)
+        end
+    end
+    local i18n_joined = table.concat(i18n_texts, "\n")
+    assert_eq(i18n_joined:find("Lidos", 1, true) ~= nil, true, "shelf filter translates 'read' dynamically to 'Lidos'")
+    assert_eq(i18n_joined:find("Estante", 1, true) ~= nil, true, "navbar translates 'Shelf' dynamically to 'Estante'")
+    assert_eq(i18n_joined:find("Perfil", 1, true) ~= nil, true, "navbar translates 'Profile' dynamically to 'Perfil'")
+    assert_eq(i18n_joined:find("Fila", 1, true) ~= nil, true, "navbar translates 'Queue' dynamically to 'Queue' -> 'Fila'")
+    assert_eq(Quotes.colorLabel("#0372C6"), "Azul", "Quotes.colorLabel translates dynamically")
+
+    -- 13. Real production quote schema uses user.is_my_profile without user.id/username
+    local real_quote_resp = {
+        total_items = 2,
+        total_pages = 1,
+        items = {
+            {
+                id = "q_mine",
+                title = "Seis palmos bastam.",
+                text = "Nota p. 48",
+                color = "#0372C6",
+                type = "quote",
+                book = {},
+                user = { is_my_profile = true, name = "Leitor Teste", photo_filename = "https://example.com/a.jpg" },
+            },
+            {
+                id = "q_other",
+                title = "Outra citação.",
+                text = "",
+                color = "#D19C00",
+                type = "quote",
+                book = {},
+                user = { is_my_profile = false, name = "Outro", photo_filename = "" },
+            },
+        },
+    }
+    local rq_norm = Quotes.extractRemoteQuotes(real_quote_resp)
+    local rq_mine = Quotes.filterUserQuotes(rq_norm, { id = "999", username = "leitor" })
+    assert_eq(#rq_mine, 1, "filterUserQuotes keeps real API quote with user.is_my_profile=true")
+    assert_eq(rq_mine[1] and rq_mine[1].id, "q_mine", "filterUserQuotes excludes user.is_my_profile=false")
+    assert_eq(rq_mine[1] and rq_mine[1].description, "Nota p. 48", "normalizeRemoteQuote reads item.text as description")
+    local rq_match = Quotes.findMatchingQuote(rq_norm, "Seis palmos bastam.", { id = "999", username = "leitor" })
+    assert_eq(rq_match and rq_match.id, "q_mine", "findMatchingQuote matches real API quote via is_my_profile")
 end)()
 
 print("ALL SKOOB TESTS PASSED")

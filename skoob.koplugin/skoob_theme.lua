@@ -60,20 +60,9 @@ function Theme.s(value)
     return math.floor(Screen:scaleBySize(value) + 0.5)
 end
 
-local function canHWInvert()
-    if Screen == nil or type(Screen.canHWInvert) ~= "function" then
-        return false
-    end
-    local ok, res = pcall(function()
-        return Screen:canHWInvert()
-    end)
-    return ok and res == true
-end
-
 function Theme.palette()
     local color = isColor()
     local night = isNight()
-    local e_ink_sw_night = (not color) and night and (not canHWInvert())
     local zen_bg, zen_fg = readZenAccent()
 
     local pal
@@ -100,6 +89,8 @@ function Theme.palette()
             badge_fg = Blitbuffer.colorFromString("#7AC8FF"),
             badge_border = Blitbuffer.colorFromString("#1D9BF0"),
             star = Blitbuffer.colorFromString("#F5B301"),
+            star_text = Blitbuffer.colorFromString("#F5B301"),
+            star_fg = Blitbuffer.colorFromString("#0F1419"),
             chart_bar = Blitbuffer.colorFromString("#1D9BF0"),
             chart_empty = Blitbuffer.colorFromString("#2C3B47"),
             is_color = true,
@@ -128,40 +119,12 @@ function Theme.palette()
             badge_fg = Blitbuffer.colorFromString("#0B6FB8"),
             badge_border = Blitbuffer.colorFromString("#1D9BF0"),
             star = Blitbuffer.colorFromString("#F5A623"),
+            star_text = Blitbuffer.colorFromString("#7A4E00"),
+            star_fg = Blitbuffer.colorFromString("#0F1419"),
             chart_bar = Blitbuffer.colorFromString("#1D9BF0"),
             chart_empty = Blitbuffer.colorFromString("#DDE5EA"),
             is_color = true,
             is_night = false,
-        }
-    elseif e_ink_sw_night then
-        local dark_gray = Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_GRAY_4
-        local light_gray = Blitbuffer.COLOR_LIGHT_GRAY or Blitbuffer.COLOR_GRAY_E
-        pal = {
-            accent = Blitbuffer.COLOR_WHITE,
-            accent_soft = Blitbuffer.COLOR_BLACK,
-            accent_text = Blitbuffer.COLOR_BLACK,
-            bg = Blitbuffer.COLOR_BLACK,
-            surface = Blitbuffer.COLOR_BLACK,
-            surface_alt = Blitbuffer.COLOR_BLACK,
-            ink = Blitbuffer.COLOR_WHITE,
-            text = Blitbuffer.COLOR_WHITE,
-            muted = light_gray,
-            text_muted = light_gray,
-            soft = dark_gray,
-            track = dark_gray,
-            border = Blitbuffer.COLOR_WHITE,
-            border_strong = Blitbuffer.COLOR_WHITE,
-            button_bg = Blitbuffer.COLOR_WHITE,
-            button_text = Blitbuffer.COLOR_BLACK,
-            fill = Blitbuffer.COLOR_WHITE,
-            badge_bg = Blitbuffer.COLOR_BLACK,
-            badge_fg = Blitbuffer.COLOR_WHITE,
-            badge_border = Blitbuffer.COLOR_WHITE,
-            star = Blitbuffer.COLOR_WHITE,
-            chart_bar = Blitbuffer.COLOR_WHITE,
-            chart_empty = dark_gray,
-            is_color = false,
-            is_night = true,
         }
     else
         local dark_gray = Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_GRAY_4
@@ -188,6 +151,8 @@ function Theme.palette()
             badge_fg = Blitbuffer.COLOR_BLACK,
             badge_border = Blitbuffer.COLOR_BLACK,
             star = Blitbuffer.COLOR_BLACK,
+            star_text = Blitbuffer.COLOR_BLACK,
+            star_fg = Blitbuffer.COLOR_WHITE,
             chart_bar = Blitbuffer.COLOR_BLACK,
             chart_empty = light_gray,
             is_color = false,

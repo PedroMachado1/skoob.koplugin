@@ -127,34 +127,36 @@ function Stats.parseDate(raw, opts)
 
     -- ISO-8601 datetime converted to UTC civil date without os.time
     if y == nil then
-        local ys, ms, ds, hh_s, mm_s, _ss, rest = trimmed:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)(.*)$")
+        local ys, ms, ds, hh_s, mm_s, ss_s, rest = trimmed:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)(.*)$")
         if ys ~= nil then
             y, m, d = tonumber(ys), tonumber(ms), tonumber(ds)
             local hh = tonumber(hh_s)
             local mm = tonumber(mm_s)
-            if y == nil or m == nil or d == nil or hh == nil or mm == nil
+            local ss = tonumber(ss_s)
+            if y == nil or m == nil or d == nil or hh == nil or mm == nil or ss == nil
                 or m < 1 or m > 12 or d < 1 or d > Stats.daysInMonth(y, m)
-                or hh < 0 or hh > 23 or mm < 0 or mm > 59 then
+                or hh < 0 or hh > 23 or mm < 0 or mm > 59 or ss < 0 or ss > 59 then
                 return nil
             end
             local tz_part = (rest or ""):gsub("^%.%d+", "")
             local tz_offset_min = 0
             if tz_part ~= "" and tz_part ~= "Z" and tz_part ~= "z" then
                 local sign, tzh_s, tzm_s = tz_part:match("^([+-])(%d%d):?(%d%d)$")
-                if sign ~= nil then
-                    local tzh = tonumber(tzh_s) or 0
-                    local tzm = tonumber(tzm_s) or 0
-                    tz_offset_min = tzh * 60 + tzm
-                    if sign == "-" then
-                        tz_offset_min = -tz_offset_min
-                    end
+                if sign == nil then
+                    return nil
+                end
+                local tzh = tonumber(tzh_s)
+                local tzm = tonumber(tzm_s)
+                if tzh == nil or tzm == nil or tzh > 23 or tzm > 59 then
+                    return nil
+                end
+                tz_offset_min = tzh * 60 + tzm
+                if sign == "-" then
+                    tz_offset_min = -tz_offset_min
                 end
             end
             local total_min = hh * 60 + mm - tz_offset_min
-            if total_min < 0 then
-                local day_shift = math.floor(total_min / 1440)
-                y, m, d = shiftCivilDay(y, m, d, day_shift)
-            elseif total_min >= 1440 then
+            if total_min < 0 or total_min >= 1440 then
                 local day_shift = math.floor(total_min / 1440)
                 y, m, d = shiftCivilDay(y, m, d, day_shift)
             end
@@ -309,15 +311,14 @@ local function queryBookIds(conn, digest)
 end
 
 local function queryDays(conn, book_ids, exclude_after_ts)
-    local time_filter = "start_time > 0"
+    local time_filter = "start_time > 0 AND duration > 0 AND page > 0"
     if type(exclude_after_ts) == "number" and exclude_after_ts > 0 then
         time_filter = time_filter .. string.format(" AND start_time < %d", math.floor(exclude_after_ts))
     end
     local sql = string.format([[
         SELECT date(start_time, 'unixepoch', 'localtime') AS day,
                SUM(duration) AS seconds,
-               COUNT(DISTINCT page) AS pages,
-               MAX(CASE WHEN total_pages >= 1 THEN page * 1.0 / total_pages ELSE 0 END) AS max_frac
+               COUNT(DISTINCT page) AS pages
         FROM page_stat_data
         WHERE id_book IN (%s) AND %s
         GROUP BY day
@@ -335,7 +336,6 @@ local function queryDays(conn, book_ids, exclude_after_ts)
                 day = day,
                 seconds = tonumber(columns[2] and columns[2][i]) or 0,
                 pages = tonumber(columns[3] and columns[3][i]) or 0,
-                max_frac = tonumber(columns[4] and columns[4][i]) or 0,
             }
         end
     end
@@ -414,7 +414,7 @@ function Stats.extractReadingDates(digest, opts)
         local last_day = meaningful[#meaningful] and meaningful[#meaningful].day or nil
         local summary_mod = (type(summary) == "table" and summary.skoob_status == "read") and summary.modified or nil
         if summary_mod and last_day then
-            if summary_mod == today and last_day < today then
+            if opts.flush_stats ~= false and summary_mod == today and last_day < today then
                 finished_at = last_day
             elseif started_at and summary_mod < started_at then
                 finished_at = last_day

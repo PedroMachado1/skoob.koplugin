@@ -21,10 +21,10 @@ local SkoobHub = InputContainer:extend({
 SkoobHub.SHELF_LIMIT = 18
 
 local TABS = {
-    { id = "shelf", icon = "shelf", label = _("Shelf") },
-    { id = "search", icon = "search", label = _("Search") },
-    { id = "profile", icon = "profile", label = _("Profile") },
-    { id = "queue", icon = "queue", label = _("Queue") },
+    { id = "shelf", icon = "shelf", label_key = "Shelf" },
+    { id = "search", icon = "search", label_key = "Search" },
+    { id = "profile", icon = "profile", label_key = "Profile" },
+    { id = "queue", icon = "queue", label_key = "Queue" },
 }
 
 local DETAIL_CALLBACK_KEYS = {
@@ -42,12 +42,12 @@ local DETAIL_CALLBACK_KEYS = {
 }
 
 local FILTER_LABELS = {
-    reading = _("Reading"),
-    want_to_read = _("Want to read"),
-    read = _("Read (plural)"),
-    rereading = _("Rereading"),
-    abandoned = _("Abandoned"),
-    all = _("All"),
+    reading = "Reading",
+    want_to_read = "Want to read",
+    read = "Read (plural)",
+    rereading = "Rereading",
+    abandoned = "Abandoned",
+    all = "All",
 }
 
 function SkoobHub:init()
@@ -82,16 +82,27 @@ function SkoobHub:init()
             PgBack = { { Device.input.group.PgBack } },
         }
     end
-    self:applyTopPageCallbacks()
+    self:applyTopPageCallbacks(true)
 end
 
-function SkoobHub:applyTopPageCallbacks()
+function SkoobHub:applyTopPageCallbacks(preserve_missing)
     local top = self:currentPage()
-    if top and top.name == "book_detail" and type(top.callbacks) == "table" then
-        for _i, key in ipairs(DETAIL_CALLBACK_KEYS) do
-            self[key] = top.callbacks[key]
+    local cbs = (top and top.name == "book_detail" and type(top.callbacks) == "table") and top.callbacks or nil
+    for _i, key in ipairs(DETAIL_CALLBACK_KEYS) do
+        if cbs ~= nil then
+            self[key] = cbs[key]
+        elseif not preserve_missing then
+            self[key] = nil
         end
     end
+end
+
+function SkoobHub:switchTab(tab_id)
+    self.page_stack = {}
+    self.return_to_reader = false
+    self.active_tab = tab_id
+    self:applyTopPageCallbacks()
+    self:cancelCoverQueue()
 end
 
 function SkoobHub:currentPage()
@@ -180,11 +191,15 @@ function SkoobHub:update(patch)
             for sk, sv in pairs(v) do
                 self.shelf[sk] = sv
             end
-            if v.page ~= nil and v.page ~= old_page then
+            if (v.page ~= nil and v.page ~= old_page)
+                or v.loading_more == false
+                or v.error ~= nil
+                or v.offline == true then
                 self._load_more_requested_page = nil
             end
             if v.items ~= nil and (v.page == nil or v.page == 1) and v.reset_scroll ~= false then
-                self:setScroll(self:scrollKey(), 0)
+                local shelf_key = "shelf:" .. tostring(self.shelf.filter or "reading") .. ":" .. tostring(self.shelf.view_mode or "grid")
+                self:setScroll(shelf_key, 0)
                 self._load_more_requested_page = nil
             end
         elseif k == "search" and type(v) == "table" then
@@ -242,11 +257,13 @@ function SkoobHub:enqueueMissingCovers(books)
         seen[tostring(entry.edition_id)] = true
     end
     for _i, book in ipairs(books) do
-        local eid = book.edition_id
-        local url = book.cover_filename
-        if eid and url and not seen[tostring(eid)] and self.get_cover_fn(book) == nil then
-            seen[tostring(eid)] = true
-            self._cover_queue[#self._cover_queue + 1] = { edition_id = eid, url = url }
+        if type(book) == "table" then
+            local eid = book.edition_id
+            local url = book.cover_filename
+            if eid and url and not seen[tostring(eid)] and self.get_cover_fn(book) == nil then
+                seen[tostring(eid)] = true
+                self._cover_queue[#self._cover_queue + 1] = { edition_id = eid, url = url }
+            end
         end
     end
     if self._cover_task == nil and #self._cover_queue > 0 then
@@ -372,7 +389,8 @@ function SkoobHub:drawShelfToolbar(bb, x, y, w, pal, m)
     local lx = x + m.pad
 
     local shelf = self.shelf or {}
-    local filter_lbl = FILTER_LABELS[shelf.filter or "reading"] or (self.status_label_fn and self.status_label_fn(shelf.filter)) or _("Reading")
+    local filter_key = FILTER_LABELS[shelf.filter or "reading"]
+    local filter_lbl = (filter_key and _(filter_key)) or (self.status_label_fn and self.status_label_fn(shelf.filter)) or _("Reading")
     local filter_opts = {
         active = true,
         pal = pal,
@@ -483,10 +501,11 @@ function SkoobHub:drawNavbar(bb, x, y, w, h, pal)
         local active = (self.active_tab == tab.id) and (#self.page_stack == 0)
         local ix = tx + math.floor((tw - icon_sz) / 2)
         local iy = y + Theme.s(10)
+        local tab_label = _(tab.label_key)
         if not Canvas.icon(bb, tab.icon, ix, iy, icon_sz, { pal = pal }) then
-            Canvas.centerText(bb, tab.label:sub(1, 1), tx, iy, tw, icon_sz, Theme.face("heading"), pal.ink, { bold = true })
+            Canvas.centerText(bb, Canvas.utf8First(tab_label, "•"), tx, iy, tw, icon_sz, Theme.face("heading"), pal.ink, { bold = true })
         end
-        local lsz = Canvas.centerText(bb, tab.label, tx, y + Theme.s(40), tw, Theme.s(22), Theme.face("nav"), active and pal.ink or pal.muted, { bold = active })
+        local lsz = Canvas.centerText(bb, tab_label, tx, y + Theme.s(40), tw, Theme.s(22), Theme.face("nav"), active and pal.ink or pal.muted, { bold = active })
         if active then
             local uw = math.max(Theme.s(28), lsz.w)
             local ux = tx + math.floor((tw - uw) / 2)
@@ -501,9 +520,7 @@ function SkoobHub:drawNavbar(bb, x, y, w, h, pal)
         end
 
         Canvas.hit(self, tx, y, tw, h, function()
-            self.page_stack = {}
-            self.return_to_reader = false
-            self.active_tab = tab.id
+            self:switchTab(tab.id)
             if self.on_tab_change then
                 self.on_tab_change(tab.id)
             end
@@ -519,37 +536,53 @@ function SkoobHub:paintTo(bb, _ox, _oy)
     local w, h = m.screen_w, m.screen_h
     Canvas.rect(bb, 0, 0, w, h, pal.bg)
 
-    local cy = self:drawHeader(bb, 0, 0, w, pal, m)
     local top = self:currentPage()
+    local header_h = m.titlebar_h
 
     if not self.connected and (not top or top.name ~= "settings") then
-        Pages.drawDisconnected(self, bb, 0, cy, w, h - cy, pal, m)
+        Pages.drawDisconnected(self, bb, 0, header_h, w, h - header_h, pal, m)
+        self:drawHeader(bb, 0, 0, w, pal, m)
         return
     end
 
     local body_bottom = h - m.nav_h
+    local shelf = self.shelf or {}
+    local show_shelf_toolbar = (top == nil and self.active_tab == "shelf")
+    local toolbar_h = 0
+    if show_shelf_toolbar then
+        toolbar_h = m.toolbar_h
+        if shelf.search_term and shelf.search_term ~= "" then
+            toolbar_h = toolbar_h + Theme.s(30) + Theme.s(6)
+        end
+    end
+    local body_y = header_h + toolbar_h
+    local body_h = math.max(Theme.s(120), body_bottom - body_y)
+
+    -- Paint scrollable body before chrome so partially scrolled items never bleed over header/toolbar/navbar.
     if top then
-        local body_h = math.max(Theme.s(120), body_bottom - cy)
         if top.name == "book_detail" then
-            Pages.drawBookDetail(self, bb, top.data, 0, cy, w, body_h, pal, m)
+            Pages.drawBookDetail(self, bb, top.data, 0, body_y, w, body_h, pal, m)
         elseif top.name == "quotes" then
-            Pages.drawQuotes(self, bb, top.data, 0, cy, w, body_h, pal, m)
+            Pages.drawQuotes(self, bb, top.data, 0, body_y, w, body_h, pal, m)
         elseif top.name == "settings" then
-            Pages.drawSettings(self, bb, top.data, 0, cy, w, body_h, pal, m)
+            Pages.drawSettings(self, bb, top.data, 0, body_y, w, body_h, pal, m)
         end
     else
         if self.active_tab == "shelf" then
-            cy = self:drawShelfToolbar(bb, 0, cy, w, pal, m)
-            Pages.drawShelf(self, bb, 0, cy, w, math.max(Theme.s(120), body_bottom - cy), pal, m)
+            Pages.drawShelf(self, bb, 0, body_y, w, body_h, pal, m)
         elseif self.active_tab == "search" then
-            Pages.drawSearch(self, bb, 0, cy, w, math.max(Theme.s(120), body_bottom - cy), pal, m)
+            Pages.drawSearch(self, bb, 0, body_y, w, body_h, pal, m)
         elseif self.active_tab == "profile" then
-            Pages.drawProfile(self, bb, 0, cy, w, math.max(Theme.s(120), body_bottom - cy), pal, m)
+            Pages.drawProfile(self, bb, 0, body_y, w, body_h, pal, m)
         elseif self.active_tab == "queue" then
-            Pages.drawQueue(self, bb, 0, cy, w, math.max(Theme.s(120), body_bottom - cy), pal, m)
+            Pages.drawQueue(self, bb, 0, body_y, w, body_h, pal, m)
         end
     end
 
+    local hy = self:drawHeader(bb, 0, 0, w, pal, m)
+    if show_shelf_toolbar then
+        self:drawShelfToolbar(bb, 0, hy, w, pal, m)
+    end
     self:drawNavbar(bb, 0, body_bottom, w, m.nav_h, pal)
 end
 
@@ -589,8 +622,7 @@ function SkoobHub:onSwipeHub(_arg, ges)
     if not ges then return false end
     local dir = ges.direction
     local sw = Device.screen:getWidth()
-    local sh = Device.screen:getHeight()
-    local top_zone = math.max(Theme.s(64), math.floor(sh * 0.125))
+    local top_zone = Theme.metrics().titlebar_h
     if dir == "east" and #self.page_stack > 0 and ges.pos and ges.pos.x < sw * 0.33 then
         self:popPage()
         return true
@@ -612,8 +644,12 @@ end
 function SkoobHub:onPanHub(_arg, ges)
     local pos = ges and ges.pos
     if not pos then return false end
-    if not self._dragging_sb and Scroll.hitScrollbar(self, pos.x, pos.y) then
-        self._dragging_sb = true
+    if not self._pan_started then
+        self._pan_started = true
+        local origin = (ges and ges.start_pos) or pos
+        if Scroll.hitScrollbar(self, origin.x, origin.y) then
+            self._dragging_sb = true
+        end
     end
     if self._dragging_sb then
         local rects = Scroll.paintDragThumb(self, Device.screen.bb, pos.y, Theme.palette())
@@ -628,6 +664,7 @@ function SkoobHub:onPanHub(_arg, ges)
 end
 
 function SkoobHub:onPanReleaseHub(_arg, ges)
+    self._pan_started = false
     if self._dragging_sb then
         self._dragging_sb = false
         local pos = ges and ges.pos
@@ -661,6 +698,10 @@ function SkoobHub:onPgBack()
 end
 
 function SkoobHub:onClose()
+    if self._closing then
+        return true
+    end
+    self._closing = true
     self:cancelCoverQueue()
     UIManager:close(self)
     if self.on_close then
@@ -670,6 +711,7 @@ function SkoobHub:onClose()
 end
 
 function SkoobHub:onShow()
+    self._closing = false
     UIManager:setDirty(self, function()
         return "ui", self.dimen
     end)
@@ -677,6 +719,8 @@ function SkoobHub:onShow()
 end
 
 function SkoobHub:onCloseWidget()
+    self._dragging_sb = false
+    self._pan_started = false
     self:cancelCoverQueue()
     if self.on_widget_closed then
         self.on_widget_closed(self)

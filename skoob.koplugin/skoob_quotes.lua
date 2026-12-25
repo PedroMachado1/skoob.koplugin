@@ -8,13 +8,13 @@ local Quotes = {}
 local DEFAULT_COLOR = "#0372C6"
 
 local COLORS = {
-    { key = "BLUE", hex = "#0372C6", label = _("Blue") },
-    { key = "YELLOW", hex = "#D19C00", label = _("Yellow") },
-    { key = "PINK", hex = "#D9005C", label = _("Pink") },
-    { key = "PURPLE", hex = "#6430F7", label = _("Purple") },
-    { key = "ORANGE", hex = "#CC5802", label = _("Orange") },
-    { key = "GREEN", hex = "#00825D", label = _("Green") },
-    { key = "DARK_GRAY", hex = "#536471", label = _("Dark gray") },
+    { key = "BLUE", hex = "#0372C6", label_key = "Blue" },
+    { key = "YELLOW", hex = "#D19C00", label_key = "Yellow" },
+    { key = "PINK", hex = "#D9005C", label_key = "Pink" },
+    { key = "PURPLE", hex = "#6430F7", label_key = "Purple" },
+    { key = "ORANGE", hex = "#CC5802", label_key = "Orange" },
+    { key = "GREEN", hex = "#00825D", label_key = "Green" },
+    { key = "DARK_GRAY", hex = "#536471", label_key = "Dark gray" },
 }
 
 local VALID_COLORS = {}
@@ -112,7 +112,7 @@ function Quotes.colorLabel(hex)
     if type(hex) == "string" then
         local entry = VALID_COLORS[hex:upper()]
         if entry then
-            return entry.label
+            return _(entry.label_key)
         end
     end
     return _("Blue")
@@ -245,17 +245,22 @@ function Quotes.extractLocalHighlights(opts)
     end
 
     local default_color = opts.default_color or DEFAULT_COLOR
-    local out = {}
-    local seen = {}
-    for _i, item in ipairs(raw) do
-        local norm = Quotes.normalizeAnnotation(item, default_color)
-        if norm and not seen[norm.key] then
-            seen[norm.key] = true
-            out[#out + 1] = norm
+    local keys = {}
+    for k in pairs(raw) do
+        if type(k) == "number" then
+            keys[#keys + 1] = k
+        end
+    end
+    table.sort(keys)
+    local candidates = {}
+    for _i, k in ipairs(keys) do
+        local norm = Quotes.normalizeAnnotation(raw[k], default_color)
+        if norm then
+            candidates[#candidates + 1] = norm
         end
     end
 
-    table.sort(out, function(a, b)
+    table.sort(candidates, function(a, b)
         local pa = a.pageno or math.huge
         local pb = b.pageno or math.huge
         if pa ~= pb then
@@ -266,6 +271,15 @@ function Quotes.extractLocalHighlights(opts)
         return da < db
     end)
 
+    local out = {}
+    local seen = {}
+    for _i, norm in ipairs(candidates) do
+        if not seen[norm.key] then
+            seen[norm.key] = true
+            out[#out + 1] = norm
+        end
+    end
+
     return out
 end
 
@@ -273,22 +287,30 @@ function Quotes.normalizeRemoteQuote(item)
     if type(item) ~= "table" then
         return nil
     end
-    local id = item.id or item.id_feed_book_options
+    local id = item.id or item.id_feed_book_options or item.feed_id
     if id == nil or tostring(id) == "" then
         return nil
     end
     local user = type(item.user) == "table" and item.user or {}
     local title = Quotes.normalizeText(item.title)
     local description = Quotes.normalizeText(item.text or item.description)
+    local raw_uid = (user.id ~= nil and user.id) or item.user_id
+    local is_my_profile = nil
+    if type(user.is_my_profile) == "boolean" then
+        is_my_profile = user.is_my_profile
+    elseif type(item.is_my_profile) == "boolean" then
+        is_my_profile = item.is_my_profile
+    end
     return {
         id = tostring(id),
         edition_id = tonumber(item.editionId or item.edition_id),
         title = title,
         description = description,
         color = Quotes.normalizeColor(item.color, DEFAULT_COLOR),
-        user_id = user.id ~= nil and tostring(user.id) or nil,
-        username = type(user.username) == "string" and user.username or nil,
-        user_name = type(user.name) == "string" and user.name or nil,
+        user_id = raw_uid ~= nil and tostring(raw_uid) or nil,
+        username = (type(user.username) == "string" and user.username) or (type(item.username) == "string" and item.username) or nil,
+        user_name = (type(user.name) == "string" and user.name) or (type(item.user_name) == "string" and item.user_name) or nil,
+        is_my_profile = is_my_profile,
         time_since_posted = type(item.time_since_posted) == "string" and item.time_since_posted or nil,
         is_spoiler = item.is_spoiler == true,
         key = Quotes.hashText(title),
@@ -297,6 +319,12 @@ end
 
 function Quotes.isOwnQuote(quote, user)
     if type(quote) ~= "table" or type(user) ~= "table" then
+        return false
+    end
+    if quote.is_my_profile == true then
+        return true
+    end
+    if quote.is_my_profile == false then
         return false
     end
     local uid = user.id ~= nil and tostring(user.id) or nil
@@ -339,9 +367,11 @@ function Quotes.filterUserQuotes(remote_items, user)
         return out
     end
     for _i, item in ipairs(remote_items) do
-        local q = item.user_id ~= nil and item or Quotes.normalizeRemoteQuote(item)
-        if q and Quotes.isOwnQuote(q, user) then
-            out[#out + 1] = q
+        if type(item) == "table" then
+            local q = (item.key ~= nil and item.id ~= nil) and item or Quotes.normalizeRemoteQuote(item)
+            if q and Quotes.isOwnQuote(q, user) then
+                out[#out + 1] = q
+            end
         end
     end
     return out
@@ -353,10 +383,12 @@ function Quotes.findMatchingQuote(remote_items, text, user)
         return nil
     end
     for _i, item in ipairs(remote_items) do
-        local q = (item.key ~= nil or item.user_id ~= nil) and item or Quotes.normalizeRemoteQuote(item)
-        if q and q.key == target_key then
-            if user == nil or Quotes.isOwnQuote(q, user) then
-                return q
+        if type(item) == "table" then
+            local q = (item.key ~= nil and item.id ~= nil) and item or Quotes.normalizeRemoteQuote(item)
+            if q and q.key == target_key then
+                if user == nil or Quotes.isOwnQuote(q, user) then
+                    return q
+                end
             end
         end
     end
@@ -378,9 +410,10 @@ function Quotes.annotateLocalHighlights(highlights, quote_map, own_remote_quotes
         local mapped = qmap[h.key]
         local remote = by_key[h.key]
         local skipped = type(mapped) == "table" and mapped.skipped == true
+        local pending_delete = type(mapped) == "table" and mapped.pending_delete == true
         local feed_id = (remote and remote.id) or (type(mapped) == "table" and mapped.feed_id) or nil
-        local synced = (type(mapped) == "table" and not skipped) or (remote ~= nil)
-        local pending_offline = type(mapped) == "table" and mapped.pending == true
+        local synced = (type(mapped) == "table" and not skipped and not pending_delete) or (remote ~= nil and not pending_delete)
+        local pending_offline = type(mapped) == "table" and mapped.pending == true and (remote == nil or pending_delete)
         local entry = {}
         for k, v in pairs(h) do
             entry[k] = v
@@ -388,6 +421,7 @@ function Quotes.annotateLocalHighlights(highlights, quote_map, own_remote_quotes
         entry.synced = synced
         entry.skipped = skipped
         entry.pending = pending_offline
+        entry.pending_delete = pending_delete
         entry.feed_id = feed_id
         entry.remote_description = remote and remote.description or nil
         entry.remote_color = remote and remote.color or nil

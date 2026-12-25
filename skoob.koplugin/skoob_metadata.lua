@@ -44,6 +44,13 @@ local function sanitizeId(id)
     if raw == "" then
         return nil
     end
+    if #raw > 64 then
+        local h = 5381
+        for i = 1, #raw do
+            h = (h * 33 + raw:byte(i)) % 4294967296
+        end
+        return raw:sub(1, 32) .. "_" .. string.format("%08x", h)
+    end
     return raw
 end
 
@@ -70,6 +77,13 @@ local function fileExtension(path)
 end
 
 local function defaultEnsureDir(path)
+    if type(path) ~= "string" or path == "" then
+        return false
+    end
+    path = path:gsub("/+$", "")
+    if path == "" then
+        return false
+    end
     local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
     if not ok_lfs or type(lfs) ~= "table" then
         return false
@@ -119,25 +133,43 @@ local function defaultWriteFile(path, data)
         return false
     end
     local ok_write = fh:write(data)
-    fh:close()
-    if not ok_write then
+    local ok_close = fh:close()
+    if not ok_write or not ok_close then
         os.remove(tmp)
         return false
     end
-    os.remove(path)
-    if not os.rename(tmp, path) then
-        os.remove(tmp)
-        return false
+    if os.rename(tmp, path) then
+        return true
     end
-    return true
+    local bak = path .. ".bak"
+    os.remove(bak)
+    local moved_old = os.rename(path, bak)
+    if os.rename(tmp, path) then
+        if moved_old then
+            os.remove(bak)
+        end
+        return true
+    end
+    if moved_old then
+        os.rename(bak, path)
+    end
+    os.remove(tmp)
+    return false
 end
 
 local function defaultRemoveFile(path)
     if type(path) ~= "string" or path == "" then
         return false
     end
-    os.remove(path)
-    return true
+    local ok, err = os.remove(path)
+    if ok then
+        return true
+    end
+    if type(err) == "string" and err:lower():find("no such file", 1, true) ~= nil then
+        return true
+    end
+    logger.warn("Skoob: os.remove failed for", path, tostring(err))
+    return false
 end
 
 local function defaultDocSettingsMod()
@@ -208,13 +240,15 @@ function Metadata.stripHtml(text)
     if type(text) ~= "string" then
         return ""
     end
-    local clean = text:gsub("<br%s*/?>", "\n"):gsub("<[^>]+>", "")
+    local clean = text:gsub("<br%s*/?>", "\n")
+        :gsub("</p%s*>", "\n\n")
+        :gsub("<[^>]+>", "")
     clean = clean:gsub("&nbsp;", " ")
-        :gsub("&amp;", "&")
         :gsub("&quot;", '"')
         :gsub("&#39;", "'")
         :gsub("&lt;", "<")
         :gsub("&gt;", ">")
+        :gsub("&amp;", "&")
     clean = clean:gsub("[ \t]+", " "):gsub("\n%s+", "\n"):gsub("^%s+", ""):gsub("%s+$", "")
     return clean
 end
@@ -234,7 +268,7 @@ function Metadata.formatTitle(title, subtitle)
     return t .. ": " .. s
 end
 
-local function extractStringOrList(value)
+local function extractStringOrList(value, sep)
     if type(value) == "string" then
         local cleaned = trim(value)
         return cleaned ~= "" and cleaned or nil
@@ -242,9 +276,10 @@ local function extractStringOrList(value)
     if type(value) ~= "table" then
         return nil
     end
+    local list = (#value > 0) and value or (type(value.items) == "table" and value.items or value)
     local parts = {}
     local seen = {}
-    for _i, item in ipairs(value) do
+    for _i, item in ipairs(list) do
         local name = nil
         if type(item) == "string" then
             name = trim(item)
@@ -259,13 +294,13 @@ local function extractStringOrList(value)
     if #parts == 0 then
         return nil
     end
-    return table.concat(parts, ", ")
+    return table.concat(parts, sep or ", ")
 end
 
-local function firstNonEmptyList(...)
+local function firstNonEmptyList(sep, ...)
     local n = select("#", ...)
     for i = 1, n do
-        local extracted = extractStringOrList(select(i, ...))
+        local extracted = extractStringOrList(select(i, ...), sep)
         if extracted ~= nil and extracted ~= "" then
             return extracted
         end
@@ -324,6 +359,25 @@ local function extractSynopsis(details, book)
     return ""
 end
 
+local function aboutItemByType(details, target_type)
+    local about = type(details) == "table" and type(details.about) == "table" and details.about or nil
+    if not about or type(about.items) ~= "table" then
+        return nil
+    end
+    for _i, item in ipairs(about.items) do
+        if type(item) == "table" and tostring(item.type or ""):lower() == target_type then
+            local raw = (type(item.value) == "string" and trim(item.value) ~= "") and item.value or item.label
+            if type(raw) == "string" or type(raw) == "number" then
+                local cleaned = trim(raw)
+                if cleaned ~= "" then
+                    return cleaned
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function Metadata.buildCustomProps(book, details, options)
     book = type(book) == "table" and book or {}
     details = type(details) == "table" and details or {}
@@ -346,22 +400,23 @@ function Metadata.buildCustomProps(book, details, options)
     )
     setField("title", title)
 
-    local authors = firstNonEmptyList(details.authors, details.author, book.authors, book.author)
+    local authors = firstNonEmptyList("\n", details.authors, details.author, book.authors, book.author)
     setField("authors", authors)
 
     local publisher = firstNonEmpty(details.publisher, options.publisher_name, options.publisher, book.publisher)
-    local year = extractYear(details.year, options.year, book.year)
+    local year = extractYear(details.year, aboutItemByType(details, "year"), options.year, book.year)
     local isbn = firstNonEmpty(details.isbn13, details.isbn10, book.isbn13, book.isbn10)
 
     setField("publisher", publisher)
     setField("year", year)
     setField("identifiers", isbn)
 
-    local language = firstNonEmptyList(details.language, details.lang, options.language, book.language)
+    local language = firstNonEmptyList(", ", details.language, details.lang, options.language, book.language)
     setField("language", language)
 
     local about = type(details.about) == "table" and details.about or nil
     local keywords = firstNonEmptyList(
+        "\n",
         details.genres,
         details.categories,
         details.tags,
@@ -467,6 +522,9 @@ local function refreshCaches(doc_path, props, ui, deps, clear_managed)
         pcall(function()
             uim:broadcastEvent(ev_cls:new("InvalidateMetadataCache", doc_path))
         end)
+        pcall(function()
+            uim:broadcastEvent(ev_cls:new("BookMetadataChanged", doc_path))
+        end)
     end
 
     local bim = deps.book_info_manager
@@ -475,7 +533,28 @@ local function refreshCaches(doc_path, props, ui, deps, clear_managed)
     end
 end
 
-local function writeCustomProps(ds_mod, meta_path, doc_path, props)
+local function extractOriginalDocProps(ui, doc_path)
+    if not ui or not ui.document or ui.document.file ~= doc_path then
+        return nil
+    end
+    local orig = nil
+    if type(ui.document.getProps) == "function" then
+        local ok, p = pcall(ui.document.getProps, ui.document)
+        if ok and type(p) == "table" then
+            orig = copyTable(p)
+        end
+    end
+    if orig == nil and type(ui.doc_props) == "table" then
+        orig = copyTable(ui.doc_props)
+    end
+    if type(orig) == "table" then
+        orig.display_title = nil
+    end
+    return orig
+end
+
+local function writeCustomProps(ds_mod, meta_path, doc_path, props, opts)
+    opts = opts or {}
     if type(ds_mod.openSettingsFile) ~= "function" then
         return false, "no_open_settings_file"
     end
@@ -483,11 +562,38 @@ local function writeCustomProps(ds_mod, meta_path, doc_path, props)
     if not ok or ds == nil then
         return false, "open_failed"
     end
+
+    local existing_custom = nil
+    local existing_doc_props = nil
+    if type(ds.readSetting) == "function" then
+        existing_custom = ds:readSetting("custom_props")
+        existing_doc_props = ds:readSetting("doc_props")
+    elseif type(ds.data) == "table" then
+        existing_custom = ds.data.custom_props
+        existing_doc_props = ds.data.doc_props
+    end
+
+    local next_custom
+    if opts.replace == true or type(existing_custom) ~= "table" then
+        next_custom = copyTable(props)
+    else
+        next_custom = copyTable(existing_custom)
+        for k, v in pairs(props) do
+            next_custom[k] = copyTable(v)
+        end
+    end
+
     if type(ds.saveSetting) == "function" then
-        ds:saveSetting("custom_props", copyTable(props))
+        ds:saveSetting("custom_props", next_custom)
+        if existing_doc_props == nil and type(opts.doc_props) == "table" then
+            ds:saveSetting("doc_props", copyTable(opts.doc_props))
+        end
     else
         ds.data = ds.data or {}
-        ds.data.custom_props = copyTable(props)
+        ds.data.custom_props = next_custom
+        if ds.data.doc_props == nil and type(opts.doc_props) == "table" then
+            ds.data.doc_props = copyTable(opts.doc_props)
+        end
     end
     if type(ds.flushCustomMetadata) == "function" then
         local ok_flush, res_flush = pcall(ds.flushCustomMetadata, ds, doc_path)
@@ -552,16 +658,38 @@ function Metadata.apply(opts)
         return { ok = false, reason = "no_sidecar_paths" }
     end
 
-    if not d.ensure_dir(paths.sidecar_dir) then
+    local sidecar_ready = d.ensure_dir(paths.sidecar_dir)
+    if not sidecar_ready and type(d.doc_settings_mod.getCustomLocationCandidates) == "function" then
+        local ok_c, cands = pcall(d.doc_settings_mod.getCustomLocationCandidates, d.doc_settings_mod, doc_path)
+        if ok_c and type(cands) == "table" then
+            for _i, cand in ipairs(cands) do
+                if type(cand) == "string" and cand ~= "" then
+                    local cand_dir = cand:match("^(.*)/[^/]+$") or cand
+                    if d.ensure_dir(cand_dir) then
+                        sidecar_ready = true
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if not sidecar_ready then
         return { ok = false, reason = "sidecar_dir_failed" }
     end
 
+    local created_backup_file = nil
     local backup = type(opts.existing_backup) == "table" and copyTable(opts.existing_backup) or nil
     if backup == nil then
+        local orig_props = paths.has_custom_metadata and readCustomProps(d.doc_settings_mod, paths.custom_metadata_file) or nil
+        local raw_meta = nil
+        if paths.has_custom_metadata and orig_props == nil then
+            raw_meta = d.read_file(paths.custom_metadata_file)
+        end
         backup = {
             had_custom_metadata = paths.has_custom_metadata,
             custom_metadata_path = paths.custom_metadata_file,
-            custom_props = paths.has_custom_metadata and readCustomProps(d.doc_settings_mod, paths.custom_metadata_file) or nil,
+            custom_props = orig_props,
+            raw_custom_metadata = raw_meta,
             had_custom_cover = paths.existing_cover_file ~= nil,
             cover_orig_path = paths.existing_cover_file,
             cover_backup_path = nil,
@@ -580,11 +708,17 @@ function Metadata.apply(opts)
                 return { ok = false, reason = "cover_backup_failed" }
             end
             backup.cover_backup_path = bak_path
+            created_backup_file = bak_path
         end
     end
 
-    local ok_meta, meta_err = writeCustomProps(d.doc_settings_mod, paths.custom_metadata_file, doc_path, props)
+    local ok_meta, meta_err = writeCustomProps(d.doc_settings_mod, paths.custom_metadata_file, doc_path, props, {
+        doc_props = extractOriginalDocProps(opts.ui, doc_path),
+    })
     if not ok_meta then
+        if created_backup_file then
+            d.remove_file(created_backup_file)
+        end
         return { ok = false, reason = meta_err or "write_metadata_failed" }
     end
 
@@ -595,13 +729,16 @@ function Metadata.apply(opts)
         end
     end
 
+    local cover_dir = (type(backup.applied_metadata_path) == "string" and backup.applied_metadata_path:match("^(.*)/[^/]+$"))
+        or paths.sidecar_dir
     local cover_applied = false
+    local cover_write_failed = false
     local cover_expected = opts.cover_expected ~= false
     local cover_src = opts.cover_src
     if type(cover_src) == "string" and cover_src ~= "" and d.file_exists(cover_src) then
         local bytes = d.read_file(cover_src)
         if bytes and #bytes > 0 then
-            local dest_cover = paths.sidecar_dir .. "/cover" .. fileExtension(cover_src)
+            local dest_cover = cover_dir .. "/cover" .. fileExtension(cover_src)
             if d.write_file(dest_cover, bytes) then
                 if paths.existing_cover_file and paths.existing_cover_file ~= dest_cover then
                     d.remove_file(paths.existing_cover_file)
@@ -611,18 +748,21 @@ function Metadata.apply(opts)
                 end
                 cover_applied = true
                 backup.applied_cover_path = dest_cover
+            else
+                cover_write_failed = true
             end
         end
     end
 
-    local cover_pending = cover_expected and not cover_applied
-    refreshCaches(doc_path, props, opts.ui, d, false)
+    local cover_pending = cover_expected and not cover_applied and not cover_write_failed
+    refreshCaches(doc_path, props, opts.ui, d, true)
 
     return {
         ok = true,
         applied_fields = count,
         cover_applied = cover_applied,
         cover_pending = cover_pending,
+        cover_write_failed = cover_write_failed,
         backup = backup,
         props = props,
     }
@@ -652,9 +792,16 @@ function Metadata.restore(opts)
         or paths.custom_metadata_file
 
     if backup.had_custom_metadata and type(backup.custom_props) == "table" then
-        local ok_meta, meta_err = writeCustomProps(d.doc_settings_mod, meta_path, doc_path, backup.custom_props)
+        local ok_meta, meta_err = writeCustomProps(d.doc_settings_mod, meta_path, doc_path, backup.custom_props, {
+            replace = true,
+        })
         if not ok_meta then
             return { ok = false, reason = meta_err or "restore_metadata_failed" }
+        end
+        restored_previous = true
+    elseif backup.had_custom_metadata and type(backup.raw_custom_metadata) == "string" and backup.raw_custom_metadata ~= "" then
+        if not d.write_file(meta_path, backup.raw_custom_metadata) then
+            return { ok = false, reason = "restore_metadata_failed" }
         end
         restored_previous = true
     else
@@ -662,10 +809,13 @@ function Metadata.restore(opts)
         local function removeOnce(p)
             if type(p) == "string" and p ~= "" and not removed[p] then
                 removed[p] = true
-                d.remove_file(p)
+                return d.remove_file(p)
             end
+            return true
         end
-        removeOnce(meta_path)
+        if not removeOnce(meta_path) then
+            return { ok = false, reason = "remove_metadata_failed" }
+        end
         removeOnce(backup.applied_metadata_path)
         removeOnce(backup.custom_metadata_path)
         if paths.has_custom_metadata then
@@ -673,7 +823,7 @@ function Metadata.restore(opts)
         end
     end
 
-    local applied_cover = backup.applied_cover_path or paths.default_cover_file
+    local applied_cover = backup.applied_cover_path
     if backup.had_custom_cover and backup.cover_orig_path and backup.cover_backup_path then
         local bak_bytes = d.read_file(backup.cover_backup_path)
         if not bak_bytes or #bak_bytes == 0 then
@@ -687,13 +837,8 @@ function Metadata.restore(opts)
         end
         d.remove_file(backup.cover_backup_path)
         restored_previous = true
-    else
-        if applied_cover and applied_cover ~= backup.cover_orig_path then
-            d.remove_file(applied_cover)
-        end
-        if paths.existing_cover_file and not backup.had_custom_cover then
-            d.remove_file(paths.existing_cover_file)
-        end
+    elseif applied_cover and applied_cover ~= backup.cover_orig_path then
+        d.remove_file(applied_cover)
     end
 
     local next_props = backup.had_custom_metadata and backup.custom_props or nil

@@ -15,7 +15,14 @@ local function detectLanguage()
         end
     end
     if not lang then
-        lang = os.getenv("LC_ALL") or os.getenv("LC_MESSAGES") or os.getenv("LANG") or ""
+        for _i, env_name in ipairs({ "LC_ALL", "LC_MESSAGES", "LANG" }) do
+            local val = os.getenv(env_name)
+            if type(val) == "string" and val ~= "" then
+                lang = val
+                break
+            end
+        end
+        lang = lang or ""
     end
     lang = tostring(lang):gsub("%..*$", ""):gsub("-", "_")
     return lang
@@ -33,6 +40,8 @@ local function loadCatalog(lang)
             candidates[#candidates + 1] = "pt_BR"
         end
         candidates[#candidates + 1] = base
+    elseif lang:lower() == "pt" then
+        candidates[#candidates + 1] = "pt_BR"
     end
 
     local base_dir = nil
@@ -42,10 +51,6 @@ local function loadCatalog(lang)
     end
 
     for _i, code in ipairs(candidates) do
-        local ok, mod = pcall(require, "l10n/" .. code)
-        if ok and type(mod) == "table" then
-            return mod
-        end
         if base_dir then
             local path = base_dir .. "/l10n/" .. code .. ".lua"
             local chunk = loadfile(path)
@@ -55,6 +60,10 @@ local function loadCatalog(lang)
                     return tbl
                 end
             end
+        end
+        local ok, mod = pcall(require, "l10n/" .. code)
+        if ok and type(mod) == "table" then
+            return mod
         end
     end
 

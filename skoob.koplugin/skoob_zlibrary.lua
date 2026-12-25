@@ -9,12 +9,34 @@ local function trim(text)
     return (text:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+local function firstNonEmpty(...)
+    local n = select("#", ...)
+    for i = 1, n do
+        local v = select(i, ...)
+        if type(v) == "string" then
+            local cleaned = trim(v)
+            if cleaned ~= "" then
+                return cleaned
+            end
+        elseif type(v) == "table" then
+            local list = v[1] ~= nil and v or (type(v.items) == "table" and v.items or nil)
+            if list and list[1] ~= nil then
+                local first = type(list[1]) == "string" and trim(list[1]) or (type(list[1]) == "table" and trim(list[1].name or list[1].title or "")) or ""
+                if first ~= "" then
+                    return first
+                end
+            end
+        end
+    end
+    return ""
+end
+
 local function cleanIsbn(raw)
     if type(raw) ~= "string" and type(raw) ~= "number" then
         return nil
     end
-    local digits = tostring(raw):gsub("[^%dXx]", "")
-    if #digits == 13 or #digits == 10 then
+    local digits = tostring(raw):gsub("[%s%-]", ""):upper()
+    if digits:match("^%d%d%d%d%d%d%d%d%d%d%d%d%d$") or digits:match("^%d%d%d%d%d%d%d%d%d[%dX]$") then
         return digits
     end
     return nil
@@ -95,8 +117,8 @@ function ZLib.buildQueries(book, details)
         push(isbn)
     end
 
-    local title = trim(details.title or book.title or book.book_title or "")
-    local author = trim(details.author or book.author or "")
+    local title = firstNonEmpty(details.title, book.title, book.book_title)
+    local author = firstNonEmpty(details.authors, details.author, book.authors, book.author)
     if title ~= "" and author ~= "" then
         push(title .. " " .. author)
     elseif title ~= "" then
@@ -111,11 +133,11 @@ end
 function ZLib.fallbackQuery(book, details)
     book = book or {}
     details = details or {}
-    local title = trim(details.title or book.title or book.book_title or "")
+    local title = firstNonEmpty(details.title, book.title, book.book_title)
     if title ~= "" then
         return title
     end
-    local author = trim(details.author or book.author or "")
+    local author = firstNonEmpty(details.authors, details.author, book.authors, book.author)
     if author ~= "" then
         return author
     end
@@ -165,19 +187,31 @@ function ZLib.searchAndAct(ui, book, details, opts)
     local config = modules.config
     local may_renew = opts.may_renew ~= false
 
+    local function callLogin(retry_fn)
+        local ok_l, err_l = pcall(instance.login, instance, function(login_ok)
+            if login_ok then
+                retry_fn()
+            end
+        end)
+        if not ok_l then
+            logger.warn("Skoob: Z-Library login failed:", tostring(err_l))
+        end
+    end
+
     if not safeCall(config.hasCredentials, false) then
         if type(instance.login) == "function" then
             if opts.notify then
                 opts.notify("auth_required")
             end
-            instance:login(function(login_ok)
-                if login_ok then
-                    local next_opts = {}
-                    for k, v in pairs(opts) do
-                        next_opts[k] = v
-                    end
-                    next_opts.may_renew = false
-                    ZLib.searchAndAct(ui, book, details, next_opts)
+            callLogin(function()
+                local next_opts = {}
+                for k, v in pairs(opts) do
+                    next_opts[k] = v
+                end
+                next_opts.may_renew = false
+                local retry_res = ZLib.searchAndAct(ui, book, details, next_opts)
+                if type(opts.on_result) == "function" then
+                    opts.on_result(retry_res)
                 end
             end)
         end
@@ -199,20 +233,29 @@ function ZLib.searchAndAct(ui, book, details, opts)
 
     local function runSearches()
         local last_error = nil
-        for _i, query in ipairs(queries) do
+        local last_query = queries[#queries]
+        for idx, query in ipairs(queries) do
             local ok, res = pcall(api.search, query, user_id, user_key, languages, extensions, order, 1, content_type)
             if not ok then
-                return nil, nil, { error = tostring(res) }
-            end
-            if type(res) == "table" and res.error then
-                return nil, query, res
-            end
-            if type(res) == "table" and type(res.results) == "table" and #res.results > 0 then
+                last_error = { error = tostring(res) }
+                last_query = query
+                if idx == #queries then
+                    return nil, query, last_error
+                end
+            elseif type(res) == "table" and res.error then
+                if res.api_error == "Access denied" or idx == #queries then
+                    return nil, query, res
+                end
+                last_error = res
+                last_query = query
+            elseif type(res) == "table" and type(res.results) == "table" and #res.results > 0 then
                 return res.results, query, nil
             end
-            last_error = nil
         end
-        return {}, queries[#queries], last_error
+        if last_error ~= nil then
+            return nil, last_query, last_error
+        end
+        return {}, last_query, nil
     end
 
     local results, matched_query, err_res
@@ -224,14 +267,18 @@ function ZLib.searchAndAct(ui, book, details, opts)
 
     if err_res ~= nil then
         if err_res.api_error == "Access denied" and may_renew and type(instance.login) == "function" then
-            instance:login(function(login_ok)
-                if login_ok then
-                    local next_opts = {}
-                    for k, v in pairs(opts) do
-                        next_opts[k] = v
-                    end
-                    next_opts.may_renew = false
-                    ZLib.searchAndAct(ui, book, details, next_opts)
+            if opts.notify then
+                opts.notify("auth_required")
+            end
+            callLogin(function()
+                local next_opts = {}
+                for k, v in pairs(opts) do
+                    next_opts[k] = v
+                end
+                next_opts.may_renew = false
+                local retry_res = ZLib.searchAndAct(ui, book, details, next_opts)
+                if type(opts.on_result) == "function" then
+                    opts.on_result(retry_res)
                 end
             end)
             return { ok = false, reason = "auth_required" }
@@ -250,7 +297,11 @@ function ZLib.searchAndAct(ui, book, details, opts)
     local mode = opts.mode == "download" and "download" or "search"
     if mode == "download" then
         local target = results[1]
-        instance:downloadBook(target)
+        local ok_dl, err_dl = pcall(instance.downloadBook, instance, target)
+        if not ok_dl then
+            logger.warn("Skoob: Z-Library downloadBook failed:", tostring(err_dl))
+            return { ok = false, reason = "download_error", error = tostring(err_dl) }
+        end
         return { ok = true, action = "download", book = target, query = matched_query }
     end
 
@@ -261,18 +312,23 @@ function ZLib.searchAndAct(ui, book, details, opts)
         end
     end
 
-    instance.current_search_query = matched_query
-    instance.current_search_content_type = content_type
-    instance.current_search_filters = {
-        languages = languages,
-        extensions = extensions,
-        order = order,
-    }
-    instance.current_search_api_page_loaded = 1
-    instance.all_search_results_data = results
-    instance.has_more_api_results = true
-
-    instance:displaySearchResults(results, matched_query)
+    local ok_disp, err_disp = pcall(function()
+        instance.current_search_query = matched_query
+        instance.current_search_content_type = content_type
+        instance.current_search_filters = {
+            languages = languages,
+            extensions = extensions,
+            order = order,
+        }
+        instance.current_search_api_page_loaded = 1
+        instance.all_search_results_data = results
+        instance.has_more_api_results = true
+        instance:displaySearchResults(results, matched_query)
+    end)
+    if not ok_disp then
+        logger.warn("Skoob: Z-Library displaySearchResults failed:", tostring(err_disp))
+        return { ok = false, reason = "display_error", error = tostring(err_disp) }
+    end
     return { ok = true, action = "search", count = #results, query = matched_query }
 end
 

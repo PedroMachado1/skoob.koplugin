@@ -40,6 +40,9 @@ local function base64UrlDecode(input)
         if v1 == nil or v2 == nil or v3 == nil or v4 == nil then
             return nil
         end
+        if c3 == "=" and c4 ~= "=" then
+            return nil
+        end
 
         local n = v1 * 262144 + v2 * 4096 + v3 * 64 + v4
         local b1 = math.floor(n / 65536) % 256

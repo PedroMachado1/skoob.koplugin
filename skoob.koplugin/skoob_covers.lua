@@ -14,6 +14,13 @@ local TOTAL_TIMEOUT = 8
 local USER_AGENT = "Skoob/5.7.1 (com.gaudium.skoob; build:5800547; Android:32) KOReader"
 
 local function ensureDir(path)
+    if type(path) ~= "string" or path == "" then
+        return false
+    end
+    path = path:gsub("/+$", "")
+    if path == "" then
+        return false
+    end
     local mode = lfs.attributes(path, "mode")
     if mode == "directory" then
         return true
@@ -25,6 +32,44 @@ local function ensureDir(path)
     return lfs.mkdir(path) == true
 end
 
+local function isValidImageFile(path)
+    local fh = io.open(path, "rb")
+    if fh == nil then
+        return false
+    end
+    local head = fh:read(12)
+    fh:close()
+    if type(head) ~= "string" or #head < 4 then
+        return false
+    end
+    if head:sub(1, 3) == "\255\216\255" then
+        return true -- JPEG
+    end
+    if head:sub(1, 8) == "\137PNG\r\n\26\n" then
+        return true -- PNG
+    end
+    if head:sub(1, 4) == "GIF8" then
+        return true -- GIF
+    end
+    if #head >= 12 and head:sub(1, 4) == "RIFF" and head:sub(9, 12) == "WEBP" then
+        return true -- WebP
+    end
+    return false
+end
+
+local function findHeader(headers, name)
+    if type(headers) ~= "table" then
+        return nil
+    end
+    local target = name:lower()
+    for k, v in pairs(headers) do
+        if type(k) == "string" and k:lower() == target and type(v) == "string" and v ~= "" then
+            return v
+        end
+    end
+    return nil
+end
+
 local function fileExists(path)
     if type(path) ~= "string" or path == "" then
         return false
@@ -34,7 +79,17 @@ local function fileExists(path)
 end
 
 function Covers.isAllowedUrl(cover_url)
-    return type(cover_url) == "string" and (cover_url:match("^https://") ~= nil or cover_url:match("^http://") ~= nil)
+    if type(cover_url) ~= "string" or cover_url == "" then
+        return false
+    end
+    if cover_url:find("%s") ~= nil then
+        return false
+    end
+    local parsed = url.parse(cover_url)
+    return parsed ~= nil
+        and (parsed.scheme == "https" or parsed.scheme == "http")
+        and type(parsed.host) == "string"
+        and parsed.host ~= ""
 end
 
 function Covers.sanitizeId(edition_id)
@@ -97,7 +152,7 @@ function Covers:cachedAvatarPath(user_id)
     return nil
 end
 
-function Covers:downloadAvatar(user_id, photo_url)
+function Covers:downloadAvatar(user_id, photo_url, force_retry)
     if not Covers.isAllowedUrl(photo_url) then
         return nil
     end
@@ -105,7 +160,7 @@ function Covers:downloadAvatar(user_id, photo_url)
     if dest == nil then
         return nil
     end
-    return self:downloadTo(dest, photo_url, "avatar_" .. tostring(user_id))
+    return self:downloadTo(dest, photo_url, "avatar_" .. tostring(user_id), force_retry)
 end
 
 function Covers:clearFailed(edition_id)
@@ -116,6 +171,10 @@ function Covers:clearFailed(edition_id)
     local path = self:pathFor(edition_id)
     if path ~= nil then
         self.failed[path] = nil
+    end
+    local av = self:avatarPath(edition_id)
+    if av ~= nil then
+        self.failed[av] = nil
     end
 end
 
@@ -160,33 +219,56 @@ function Covers:downloadTo(dest, cover_url, log_id, force_retry)
 
     local requester = parsed.scheme == "https" and require("ssl.https").request or http.request
     socketutil:set_timeout(BLOCK_TIMEOUT, TOTAL_TIMEOUT)
-    local ok, result, code = pcall(requester, {
+    local sink = (type(socketutil.file_sink) == "function") and socketutil.file_sink(file) or ltn12.sink.file(file)
+    local ok, result, code, resp_headers = pcall(requester, {
         url = cover_url,
         method = "GET",
         headers = {
             ["user-agent"] = USER_AGENT,
             ["accept"] = "image/*",
         },
-        sink = ltn12.sink.file(file),
+        sink = sink,
     })
     socketutil:reset_timeout()
 
+    local ok_close = true
+    if io.type(file) == "file" then
+        ok_close = file:close() == true
+    end
+
     local status = tonumber(code)
-    if not ok or result == nil or status == nil or status < 200 or status > 299 or not fileExists(tmp) then
+    local ct = findHeader(resp_headers, "content-type")
+    local bad_ct = ct ~= nil and ct:lower():find("^image/") == nil
+    local cl = tonumber(findHeader(resp_headers, "content-length"))
+    local size = lfs.attributes(tmp, "size")
+    local truncated = cl ~= nil and cl > 0 and (type(size) ~= "number" or size < cl)
+
+    if not ok or not ok_close or result == nil or status == nil or status < 200 or status > 299
+        or bad_ct or truncated or not fileExists(tmp) or not isValidImageFile(tmp) then
         os.remove(tmp)
         self.failed[dest] = true
-        logger.warn("Skoob: falha ao baixar imagem", tostring(log_id), tostring(code))
+        logger.warn("Skoob: falha ao baixar imagem", tostring(log_id), tostring(code), tostring(ct))
         return nil
     end
 
-    os.remove(dest)
-    local renamed = os.rename(tmp, dest)
-    if not renamed then
-        os.remove(tmp)
-        return nil
+    if os.rename(tmp, dest) then
+        return dest
     end
-
-    return dest
+    local bak = dest .. ".bak"
+    os.remove(bak)
+    local moved_old = os.rename(dest, bak)
+    if os.rename(tmp, dest) then
+        if moved_old then
+            os.remove(bak)
+        end
+        return dest
+    end
+    if moved_old then
+        os.rename(bak, dest)
+    end
+    os.remove(tmp)
+    logger.warn("Skoob: falha ao mover imagem baixada", tostring(log_id))
+    return nil
 end
 
 return Covers

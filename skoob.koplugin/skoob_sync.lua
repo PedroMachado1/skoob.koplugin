@@ -20,7 +20,10 @@ local function round(value)
     return math.floor(value + 0.5)
 end
 
-local function isRetryableFailure(status)
+local function isRetryableFailure(status, err)
+    if err == "unsupported" or err == "invalid_url" then
+        return false
+    end
     if status == nil then
         return true
     end
@@ -144,7 +147,7 @@ function Sync.mergeReadingDates(remote_items, target, opts)
 
     if mode == "delete_index" then
         local idx = tonumber(opts.index)
-        if idx ~= nil and idx >= 1 and idx <= #entries then
+        if idx ~= nil and idx == math.floor(idx) and idx >= 1 and idx <= #entries then
             table.remove(entries, idx)
         end
     elseif mode == "replace_index" then
@@ -188,7 +191,11 @@ function Sync.mergeReadingDates(remote_items, target, opts)
                 e.finished_at = target_finish
             end
             if e.started_at and e.finished_at and e.started_at > e.finished_at then
-                e.started_at = target_start or e.finished_at
+                if target_start ~= nil and target_finish == nil then
+                    e.finished_at = nil
+                else
+                    e.started_at = e.finished_at
+                end
             end
         else
             entries[#entries + 1] = {
@@ -234,7 +241,11 @@ function Sync.mergeReadingDates(remote_items, target, opts)
                     e.finished_at = target_finish
                 end
                 if e.started_at and e.finished_at and e.started_at > e.finished_at then
-                    e.started_at = target_start or e.finished_at
+                    if target_start ~= nil and target_finish == nil then
+                        e.finished_at = nil
+                    else
+                        e.started_at = e.finished_at
+                    end
                 end
             else
                 if target_start ~= nil and (e.started_at == nil or (today and e.started_at == today and target_start < today)) then
@@ -281,6 +292,9 @@ function Sync:queueOp(op)
 
     if op.type == "quote_delete" then
         local cancelled_create = false
+        local link = op.digest and self.settings:getLink(op.digest) or nil
+        local q_entry = link and type(link.quote_map) == "table" and op.quote_key and link.quote_map[op.quote_key] or nil
+        local has_remote_id = type(q_entry) == "table" and q_entry.feed_id ~= nil and q_entry.feed_id ~= ""
         for _i, existing in ipairs(queue) do
             local same_edition = tostring(existing.edition_id) == tostring(op.edition_id)
             if same_edition and existing.type == "quote_create" and op.quote_key and existing.quote_key == op.quote_key then
@@ -292,9 +306,10 @@ function Sync:queueOp(op)
                 next_queue[#next_queue + 1] = existing
             end
         end
-        if not cancelled_create then
+        if not cancelled_create or has_remote_id then
             next_queue[#next_queue + 1] = op
         end
+        op._cancelled_local_only = cancelled_create and not has_remote_id
     elseif op.type == "quote_update" then
         local updated_create = false
         for _i, existing in ipairs(queue) do
@@ -316,6 +331,7 @@ function Sync:queueOp(op)
         if not updated_create then
             next_queue[#next_queue + 1] = op
         end
+        op._merged_into_create = updated_create
     elseif op.type == "quote_create" then
         for _i, existing in ipairs(queue) do
             local same_edition = tostring(existing.edition_id) == tostring(op.edition_id)
@@ -336,8 +352,14 @@ function Sync:queueOp(op)
                 and tostring(existing.edition_id) == tostring(op.edition_id)
                 and (existing.mode or "sync") == (op.mode or "sync")
             if same_target then
-                merged_op.started_at = op.started_at or existing.started_at
-                merged_op.finished_at = op.finished_at or existing.finished_at
+                local next_s = op.started_at or existing.started_at
+                local next_f = op.finished_at or existing.finished_at
+                if next_s and next_f and next_s > next_f then
+                    next_s = op.started_at
+                    next_f = op.finished_at
+                end
+                merged_op.started_at = next_s
+                merged_op.finished_at = next_f
                 merged_op.overwrite_existing = (op.overwrite_existing == true) or (existing.overwrite_existing == true)
                 merged_op.title = op.title or existing.title
             else
@@ -346,6 +368,7 @@ function Sync:queueOp(op)
         end
         next_queue[#next_queue + 1] = merged_op
     else
+        local is_reread_status = op.type == "status" and op.status == "rereading"
         for _i, existing in ipairs(queue) do
             local same_edition = tostring(existing.edition_id) == tostring(op.edition_id)
             local same_target = existing.type == op.type and same_edition
@@ -354,8 +377,14 @@ function Sync:queueOp(op)
                 and not (existing.type == "progress" and existing.text ~= nil and existing.text ~= "")
             if should_replace then
                 -- replaced by newer op
+            elseif is_reread_status and existing.type == "reading_dates" and same_edition and (existing.mode or "sync") ~= "reread" then
+                -- discard old reading_dates superseded by reread
             elseif (op.type == "status" or op.type == "progress") and existing.type == "reading_dates" and same_edition then
-                deferred_dates[#deferred_dates + 1] = existing
+                if not is_reread_status and not (op.type == "progress" and existing.finished_at ~= nil) then
+                    deferred_dates[#deferred_dates + 1] = existing
+                else
+                    next_queue[#next_queue + 1] = existing
+                end
             else
                 next_queue[#next_queue + 1] = existing
             end
@@ -367,7 +396,10 @@ function Sync:queueOp(op)
     end
 
     while #next_queue > MAX_OUTBOX_ITEMS do
-        table.remove(next_queue, 1)
+        local evicted = table.remove(next_queue, 1)
+        if evicted and evicted.type == "quote_create" then
+            self:removeQuoteFromMap(evicted.digest, evicted.quote_key, evicted.feed_id)
+        end
     end
 
     self.settings:setOutbox(next_queue)
@@ -416,7 +448,7 @@ function Sync:recordProgressSynced(digest, progress_type, progress_value, histor
     self.settings:setLink(digest, link)
 end
 
-function Sync:recordStatusSynced(digest, status)
+function Sync:recordStatusSynced(digest, status, since_date)
     local link = self.settings:getLink(digest)
     if link == nil then
         return
@@ -429,7 +461,7 @@ function Sync:recordStatusSynced(digest, status)
         link.history_entry = nil
         link.synced_finished = nil
         link.started_at_synced = nil
-        link.reread_since = self:today()
+        link.reread_since = since_date or self:today()
     elseif status == "read" then
         link.synced_finished = true
     end
@@ -514,9 +546,9 @@ function Sync:sendProgressWithAutoReading(digest, link, op, timeout, api_options
     local moved_to_reading = false
     local function promoteToReading()
         if type(self.api.setBookStatus) ~= "function" then
-            return false
+            return false, nil, nil
         end
-        local st_data = self.api:setBookStatus(op.edition_id, "reading", timeout, api_options)
+        local st_data, st_status, st_err = self.api:setBookStatus(op.edition_id, "reading", timeout, api_options)
         if st_data ~= nil then
             self:recordStatusSynced(digest, "reading")
             local refreshed = self.settings:getLink(digest)
@@ -525,13 +557,16 @@ function Sync:sendProgressWithAutoReading(digest, link, op, timeout, api_options
             end
             link.status = "reading"
             moved_to_reading = true
-            return true
+            return true, st_status, nil
         end
-        return false
+        return false, st_status, st_err
     end
 
     if link.status == "want_to_read" then
-        promoteToReading()
+        local promoted, st_status, st_err = promoteToReading()
+        if not promoted and (isAuthFailure(st_status) or isRetryableFailure(st_status, st_err)) then
+            return nil, st_status, st_err, nil, false, false
+        end
     end
 
     local data, status, err, history_id, updated = self:sendProgressSmart(
@@ -542,8 +577,10 @@ function Sync:sendProgressWithAutoReading(digest, link, op, timeout, api_options
         api_options
     )
 
-    if data == nil and status == 404 and not moved_to_reading then
-        if promoteToReading() then
+    if data == nil and status == 404 and not moved_to_reading
+        and link.status ~= "rereading" and link.status ~= "read" then
+        local promoted = promoteToReading()
+        if promoted then
             data, status, err, history_id, updated = self:sendProgressSmart(
                 digest,
                 link,
@@ -569,6 +606,8 @@ function Sync:sendReadingDates(op, timeout, api_options)
             remote_items = resp.items
         elseif type(resp) == "table" and type(resp.dates) == "table" then
             remote_items = resp.dates
+        elseif type(resp) == "table" and resp[1] ~= nil then
+            remote_items = resp
         end
     elseif status == 404 then
         remote_items = {}
@@ -646,7 +685,7 @@ function Sync:syncReadingDates(digest, dates, opts)
         return { state = "auth_failed", status = status, err = err }
     end
 
-    if isRetryableFailure(status) then
+    if isRetryableFailure(status, err) then
         self:queueOp(op)
         return { state = "queued", status = status, err = err, started_at = op.started_at, finished_at = op.finished_at }
     end
@@ -661,6 +700,7 @@ function Sync:syncFinishedBook(digest, opts)
         return { state = "unlinked" }
     end
 
+    local effective_mode = opts.mode or (link.status == "rereading" and "reread" or "sync")
     local status_res = nil
     if link.status ~= "read" or opts.force_status then
         status_res = self:setStatus(digest, "read", {
@@ -681,7 +721,7 @@ function Sync:syncFinishedBook(digest, opts)
             started_at = opts.started_at,
             finished_at = opts.finished_at,
         }, {
-            mode = opts.mode or "sync",
+            mode = effective_mode,
             overwrite_existing = true,
             offline = opts.offline,
             timeout = opts.timeout,
@@ -705,19 +745,26 @@ function Sync:syncFinishedBook(digest, opts)
         end
     end
 
-    local final_link = self.settings:getLink(digest)
-    if final_link ~= nil then
-        final_link.synced_finished = true
-        self.settings:setLink(digest, final_link)
+    local dates_rejected = dates_res ~= nil and dates_res.state == "rejected"
+    if not dates_rejected then
+        local final_link = self.settings:getLink(digest)
+        if final_link ~= nil then
+            final_link.synced_finished = true
+            self.settings:setLink(digest, final_link)
+        end
     end
 
     local state = "sent"
-    if (status_res and status_res.state == "queued") or (dates_res and dates_res.state == "queued") then
+    if (status_res and status_res.state == "queued")
+        or (dates_res and dates_res.state == "queued")
+        or (rating_res and rating_res.state == "queued") then
         state = "queued"
-    elseif (status_res == nil) and (dates_res == nil or dates_res.state == "unchanged") then
-        state = "unchanged"
-    elseif dates_res and dates_res.state == "rejected" then
+    elseif dates_rejected then
         state = "partial"
+    elseif (status_res == nil)
+        and (dates_res == nil or dates_res.state == "unchanged")
+        and (rating_res == nil or rating_res.state == "unchanged") then
+        state = "unchanged"
     end
 
     return {
@@ -812,7 +859,7 @@ function Sync:pushProgress(digest, percent, opts)
         return { state = "auth_failed", status = status, err = err }
     end
 
-    if isRetryableFailure(status) then
+    if isRetryableFailure(status, err) then
         self:queueOp(op)
         return { state = "queued", status = status, err = err, progress_type = progress_type, progress_value = progress_value }
     end
@@ -852,7 +899,7 @@ function Sync:setStatus(digest, book_status, opts)
         return { state = "auth_failed", status = status, err = err }
     end
 
-    if isRetryableFailure(status) then
+    if isRetryableFailure(status, err) then
         self:queueOp(op)
         return { state = "queued", status = status, err = err, book_status = book_status }
     end
@@ -893,7 +940,7 @@ function Sync:setRating(digest, rating, opts)
         return { state = "auth_failed", status = status, err = err }
     end
 
-    if isRetryableFailure(status) then
+    if isRetryableFailure(status, err) then
         self:queueOp(op)
         return { state = "queued", status = status, err = err, rating = num }
     end
@@ -952,7 +999,7 @@ function Sync:removeQuoteFromMap(digest, quote_key, feed_id)
     end
 end
 
-function Sync:resolveCreatedQuoteId(resp, edition_id, quote_title, timeout)
+function Sync:resolveCreatedQuoteId(resp, edition_id, quote_title, timeout, api_options)
     if type(resp) == "table" then
         local direct = resp.id or resp.id_feed_book_options or resp.feed_id
         if direct ~= nil and tostring(direct) ~= "" then
@@ -974,13 +1021,25 @@ function Sync:resolveCreatedQuoteId(resp, edition_id, quote_title, timeout)
     if type(self.api.getBookQuotes) ~= "function" then
         return nil
     end
-    local list_resp = self.api:getBookQuotes(edition_id, 1, 20, timeout)
-    if list_resp == nil then
-        return nil
+    local user = self.settings:user()
+    for page = 1, 3 do
+        local list_resp = self.api:getBookQuotes(edition_id, page, 50, timeout, api_options)
+        if list_resp == nil then
+            return nil
+        end
+        local items = Quotes.extractRemoteQuotes(list_resp)
+        if #items == 0 then
+            return nil
+        end
+        local match = Quotes.findMatchingQuote(items, quote_title, user)
+        if match and match.id then
+            return match.id
+        end
+        if #items < 50 then
+            return nil
+        end
     end
-    local items = Quotes.extractRemoteQuotes(list_resp)
-    local match = Quotes.findMatchingQuote(items, quote_title, self.settings:user())
-    return match and match.id or nil
+    return nil
 end
 
 function Sync:createQuote(digest, edition_id, quote_data, opts)
@@ -1023,7 +1082,7 @@ function Sync:createQuote(digest, edition_id, quote_data, opts)
     if data ~= nil then
         local feed_id = nil
         if not (opts.api_options and opts.api_options.skip_quote_lookup) then
-            feed_id = self:resolveCreatedQuoteId(data, op.edition_id, op.quote_title, opts.timeout)
+            feed_id = self:resolveCreatedQuoteId(data, op.edition_id, op.quote_title, opts.timeout, opts.api_options)
         end
         self:recordQuoteSynced(digest, quote_key, feed_id, op.quote_title, op.color, false)
         return { state = "sent", feed_id = feed_id, quote_key = quote_key, color = op.color, status = status }
@@ -1035,7 +1094,7 @@ function Sync:createQuote(digest, edition_id, quote_data, opts)
         return { state = "auth_failed", status = status, err = err }
     end
 
-    if isRetryableFailure(status) then
+    if isRetryableFailure(status, err) then
         self:queueOp(op)
         self:recordQuoteSynced(digest, quote_key, nil, title, color, true)
         return { state = "queued", status = status, err = err, quote_key = quote_key, color = color }
@@ -1077,8 +1136,13 @@ function Sync:updateQuote(digest, edition_id, feed_id, quote_data, opts)
 
     if opts.offline then
         self:queueOp(op)
-        self:recordQuoteSynced(digest, quote_key, op.feed_id, title, color, true)
-        return { state = "queued", feed_id = op.feed_id, quote_key = quote_key, color = color }
+        local stored_fid = op.feed_id
+        if op._merged_into_create then
+            stored_fid = nil
+        end
+        op._merged_into_create = nil
+        self:recordQuoteSynced(digest, quote_key, stored_fid, title, color, true)
+        return { state = "queued", feed_id = stored_fid, quote_key = quote_key, color = color }
     end
 
     local data, status, err = self.api:updateBookQuote(op.feed_id, op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout, opts.api_options)
@@ -1089,11 +1153,13 @@ function Sync:updateQuote(digest, edition_id, feed_id, quote_data, opts)
 
     if isAuthFailure(status) then
         self:queueOp(op)
+        self:recordQuoteSynced(digest, quote_key, op.feed_id, title, color, true)
         return { state = "auth_failed", status = status, err = err }
     end
 
-    if isRetryableFailure(status) then
+    if isRetryableFailure(status, err) then
         self:queueOp(op)
+        self:recordQuoteSynced(digest, quote_key, op.feed_id, title, color, true)
         return { state = "queued", status = status, err = err, feed_id = op.feed_id }
     end
 
@@ -1121,9 +1187,36 @@ function Sync:deleteQuote(digest, edition_id, feed_id, quote_key, opts)
         created_at = self.now(),
     }
 
+    local function markPendingDelete()
+        if not digest then
+            return
+        end
+        local l = self.settings:getLink(digest)
+        if l == nil then
+            return
+        end
+        if type(l.quote_map) ~= "table" then
+            l.quote_map = {}
+        end
+        local key = quote_key or Quotes.hashText(opts.quote_text)
+        if key then
+            local prev = type(l.quote_map[key]) == "table" and l.quote_map[key] or {}
+            prev.feed_id = prev.feed_id or op.feed_id
+            prev.pending = true
+            prev.pending_delete = true
+            l.quote_map[key] = prev
+            self.settings:setLink(digest, l)
+        end
+    end
+
     if opts.offline then
         self:queueOp(op)
-        self:removeQuoteFromMap(digest, quote_key, op.feed_id)
+        if op._cancelled_local_only then
+            self:removeQuoteFromMap(digest, quote_key, op.feed_id)
+        else
+            markPendingDelete()
+        end
+        op._cancelled_local_only = nil
         return { state = "queued", feed_id = op.feed_id }
     end
 
@@ -1135,11 +1228,23 @@ function Sync:deleteQuote(digest, edition_id, feed_id, quote_key, opts)
 
     if isAuthFailure(status) then
         self:queueOp(op)
+        if op._cancelled_local_only then
+            self:removeQuoteFromMap(digest, quote_key, op.feed_id)
+        else
+            markPendingDelete()
+        end
+        op._cancelled_local_only = nil
         return { state = "auth_failed", status = status, err = err }
     end
 
-    if isRetryableFailure(status) then
+    if isRetryableFailure(status, err) then
         self:queueOp(op)
+        if op._cancelled_local_only then
+            self:removeQuoteFromMap(digest, quote_key, op.feed_id)
+        else
+            markPendingDelete()
+        end
+        op._cancelled_local_only = nil
         return { state = "queued", status = status, err = err, feed_id = op.feed_id }
     end
 
@@ -1148,10 +1253,15 @@ end
 
 function Sync:flushOutbox(opts)
     opts = opts or {}
-    local queue = self.settings:outbox()
-    if #queue == 0 then
+    local raw_queue = self.settings:outbox()
+    if #raw_queue == 0 then
         return { sent = 0, remaining = 0, dropped = 0, auth_failed = false }
     end
+    local queue = {}
+    for i = 1, #raw_queue do
+        queue[i] = raw_queue[i]
+    end
+    local initial_len = #queue
 
     local sent = 0
     local dropped = 0
@@ -1159,40 +1269,41 @@ function Sync:flushOutbox(opts)
     local remaining = {}
 
     for i, op in ipairs(queue) do
-        local data, status
+        local data, status, op_err
         if op.type == "progress" then
             local link = self.settings:getLink(op.digest) or { edition_id = op.edition_id }
             local has_comment = op.text ~= nil and op.text ~= ""
-            local _err, history_id
-            data, status, _err, history_id = self:sendProgressWithAutoReading(op.digest, link, op, opts.timeout)
+            local history_id
+            data, status, op_err, history_id = self:sendProgressWithAutoReading(op.digest, link, op, opts.timeout)
             if data ~= nil then
                 self:recordProgressSynced(op.digest, op.progress_type, op.progress_value, history_id, has_comment, op.percent, op.allow_regression)
             end
         elseif op.type == "status" then
-            data, status = self.api:setBookStatus(op.edition_id, op.status, opts.timeout)
+            data, status, op_err = self.api:setBookStatus(op.edition_id, op.status, opts.timeout)
             if data ~= nil then
-                self:recordStatusSynced(op.digest, op.status)
+                local since_date = op.created_at and self.date(op.created_at) or nil
+                self:recordStatusSynced(op.digest, op.status, since_date)
             end
         elseif op.type == "rating" then
-            data, status = self.api:setBookRating(op.edition_id, op.rating, opts.timeout)
+            data, status, op_err = self.api:setBookRating(op.edition_id, op.rating, opts.timeout)
             if data ~= nil then
                 self:recordRatingSynced(op.digest, op.rating)
             end
         elseif op.type == "reading_dates" then
-            data, status = self:sendReadingDates(op, opts.timeout)
+            data, status, op_err = self:sendReadingDates(op, opts.timeout)
         elseif op.type == "quote_create" then
-            data, status = self.api:createBookQuote(op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout)
+            data, status, op_err = self.api:createBookQuote(op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout)
             if data ~= nil then
                 local feed_id = self:resolveCreatedQuoteId(data, op.edition_id, op.quote_title, opts.timeout)
                 self:recordQuoteSynced(op.digest, op.quote_key, feed_id, op.quote_title, op.color, false)
             end
         elseif op.type == "quote_update" then
-            data, status = self.api:updateBookQuote(op.feed_id, op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout)
+            data, status, op_err = self.api:updateBookQuote(op.feed_id, op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout)
             if data ~= nil then
                 self:recordQuoteSynced(op.digest, op.quote_key, op.feed_id, op.quote_title, op.color, false)
             end
         elseif op.type == "quote_delete" then
-            data, status = self.api:deleteBookQuote(op.edition_id, op.feed_id, opts.timeout)
+            data, status, op_err = self.api:deleteBookQuote(op.edition_id, op.feed_id, opts.timeout)
             if data ~= nil or status == 404 then
                 data = data or {}
                 self:removeQuoteFromMap(op.digest, op.quote_key, op.feed_id)
@@ -1213,13 +1324,23 @@ function Sync:flushOutbox(opts)
                 remaining[#remaining + 1] = queue[j]
             end
             break
-        elseif isRetryableFailure(status) then
+        elseif isRetryableFailure(status, op_err) then
             for j = i, #queue do
                 remaining[#remaining + 1] = queue[j]
             end
             break
         else
             dropped = dropped + 1
+            if op.type == "quote_create" then
+                self:removeQuoteFromMap(op.digest, op.quote_key, op.feed_id)
+            end
+        end
+    end
+
+    local latest_queue = self.settings:outbox()
+    if #latest_queue > initial_len then
+        for j = initial_len + 1, #latest_queue do
+            remaining[#remaining + 1] = latest_queue[j]
         end
     end
 

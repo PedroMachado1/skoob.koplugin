@@ -17,15 +17,16 @@ local SkoobPopup = InputContainer:extend({
 })
 
 local function formatSyncTime(ts)
-    if not ts or ts <= 0 then
+    local num = tonumber(ts)
+    if not num or num <= 0 then
         return _("Not synced yet")
     end
     local today = os.date("%Y-%m-%d")
-    local d = os.date("%Y-%m-%d", ts)
+    local d = os.date("%Y-%m-%d", num)
     if d == today then
-        return T(_("Synced today at %1"), os.date("%H:%M", ts))
+        return T(_("Synced today at %1"), os.date("%H:%M", num))
     end
-    return T(_("Synced on %1"), os.date("%d/%m %H:%M", ts))
+    return T(_("Synced on %1"), os.date("%d/%m %H:%M", num))
 end
 
 function SkoobPopup:init()
@@ -139,10 +140,10 @@ function SkoobPopup:drawBookBlock(bb, x, y, w, pal, m)
             bold = true,
             radius = Theme.s(12),
         })
-        if self.link.rating and tonumber(self.link.rating) > 0 then
+        if (tonumber(self.link.rating) or 0) > 0 then
             local sx = tx + badge_w + m.gap_sm
             if sx + Theme.s(40) < tx + tw then
-                Canvas.vcenterText(bb, Canvas.starsText(self.link.rating), sx, cy, tx + tw - sx, Theme.s(24), Theme.face("tiny"), pal.star)
+                Canvas.vcenterText(bb, Canvas.starsText(self.link.rating), sx, cy, tx + tw - sx, Theme.s(24), Theme.face("tiny"), pal.star_text or pal.star)
             end
         end
         cy = cy + Theme.s(30)
@@ -157,7 +158,7 @@ function SkoobPopup:drawBookBlock(bb, x, y, w, pal, m)
         Canvas.textBox(bb, _("Link this book to a Skoob edition to sync your reading progress."), tx, cy, tw, 3, Theme.s(18), Theme.face("small"), pal.muted)
     end
 
-    return y + Theme.s(132)
+    return y + Theme.s(134)
 end
 
 function SkoobPopup:paintTo(bb, _ox, _oy)

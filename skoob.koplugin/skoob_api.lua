@@ -99,6 +99,33 @@ function Api:performHttp(endpoint, method, headers, payload, timeout, options)
     return table.concat(sink), tonumber(code), nil, resp_headers
 end
 
+local function findHeader(headers, name)
+    if type(headers) ~= "table" then
+        return nil
+    end
+    local target = name:lower()
+    for k, v in pairs(headers) do
+        if type(k) == "string" and k:lower() == target and type(v) == "string" and v ~= "" then
+            return v
+        end
+    end
+    return nil
+end
+
+local function isHtmlResponse(content, resp_headers)
+    local ct = findHeader(resp_headers, "content-type")
+    if ct and ct:lower():find("text/html", 1, true) ~= nil then
+        return true
+    end
+    if type(content) == "string" then
+        local head = content:sub(1, 64):lower()
+        if head:match("^%s*<!doctype%s+html") or head:match("^%s*<html") then
+            return true
+        end
+    end
+    return false
+end
+
 function Api:rawRequest(method, path, body, query, auth_token, timeout, options)
     if options == nil or options.respect_backoff ~= false then
         if self.settings:isUnreachable(self.now()) then
@@ -108,6 +135,9 @@ function Api:rawRequest(method, path, body, query, auth_token, timeout, options)
     end
 
     local base = self.settings:baseUrl()
+    if type(base) ~= "string" or base == "" then
+        return nil, nil, "invalid_url"
+    end
     if base:sub(-1) ~= "/" then
         base = base .. "/"
     end
@@ -138,13 +168,15 @@ function Api:rawRequest(method, path, body, query, auth_token, timeout, options)
     end
 
     local label = method .. " " .. clean_path
+    local is_leaving = (timeout == Api.LEAVING_TIMEOUT)
+    local arms_backoff = (not is_leaving) and (options == nil or options.arms_backoff ~= false)
     self.settings:markBusy(label)
-    local content, status, net_err = self:performHttp(endpoint, method, headers, payload, timeout)
+    local content, status, net_err, resp_headers = self:performHttp(endpoint, method, headers, payload, timeout, options)
     self.settings:clearBusy()
 
     if net_err ~= nil then
         logger.warn("Skoob: falha de rede em", label, net_err)
-        if options == nil or options.arms_backoff ~= false then
+        if arms_backoff and net_err ~= "invalid_url" then
             self.settings:markUnreachable(BACKOFF_SECONDS, self.now())
         end
         return nil, nil, net_err
@@ -169,6 +201,10 @@ function Api:rawRequest(method, path, body, query, auth_token, timeout, options)
     end
 
     if options ~= nil and options.expect_json == false then
+        if isHtmlResponse(content, resp_headers) then
+            logger.warn("Skoob: resposta HTML inesperada (portal cativo?) em", label)
+            return nil, nil, "captive_portal"
+        end
         return { message = content }, status, nil
     end
 
@@ -199,22 +235,35 @@ function Api:refreshToken(timeout)
     end
 
     self.refreshing = true
-    local data, status, err = self:rawRequest("GET", "v1/user/refresh-jwt", nil, nil, refresh, timeout, {
+    local ok_req, data, status, err = pcall(self.rawRequest, self, "GET", "v1/user/refresh-jwt", nil, nil, refresh, timeout, {
         arms_backoff = true,
         respect_backoff = false,
     })
     self.refreshing = false
 
+    if not ok_req then
+        return nil, nil, tostring(data or "refresh_error")
+    end
+
     if data == nil then
         if status == 401 or status == 403 then
             self:handleAuthFailure()
+            return nil, 401, err
         end
         return nil, status, err
     end
 
+    if type(data) ~= "table" then
+        self:handleAuthFailure()
+        return nil, 401, "invalid_refreshed_token"
+    end
+
     local new_token = data.token
-    local new_refresh = data.refresh_token or refresh
-    if type(new_token) ~= "string" or new_token == "" or not Jwt.isValid(new_token) then
+    local new_refresh = (type(data.refresh_token) == "string" and Jwt.isValid(data.refresh_token))
+        and data.refresh_token
+        or refresh
+    if type(new_token) ~= "string" or new_token == "" or not Jwt.isValid(new_token)
+        or Jwt.needsRefresh(new_token, self.now(), 0) then
         self:handleAuthFailure()
         return nil, 401, "invalid_refreshed_token"
     end
@@ -254,19 +303,6 @@ function Api:authedRequest(method, path, body, query, timeout, options)
     end
 
     return data, req_status, req_err
-end
-
-local function findHeader(headers, name)
-    if type(headers) ~= "table" then
-        return nil
-    end
-    local target = name:lower()
-    for k, v in pairs(headers) do
-        if type(k) == "string" and k:lower() == target and type(v) == "string" and v ~= "" then
-            return v
-        end
-    end
-    return nil
 end
 
 local function isSkoobHost(host)
@@ -343,18 +379,36 @@ function Api:resolveEmailToken(input, timeout)
     local headers = {
         ["user-agent"] = "Mozilla/5.0",
     }
-    local _body, status, net_err, resp_headers = self:performHttp(trimmed, "HEAD", headers, nil, timeout, { redirect = false })
-    if net_err == nil and status == 405 then
-        _body, status, net_err, resp_headers = self:performHttp(trimmed, "GET", headers, nil, timeout, { redirect = false })
-    end
-    if net_err ~= nil then
-        return nil, net_err
-    end
-
-    local location = findHeader(resp_headers, "location")
-    local token = Api.extractEmailToken(location)
-    if token then
-        return token, nil
+    local current = trimmed
+    for _hop = 1, 3 do
+        local _body, status, net_err, resp_headers = self:performHttp(current, "HEAD", headers, nil, timeout, { redirect = false })
+        local location = findHeader(resp_headers, "location")
+        if net_err == nil and (status == 400 or status == 403 or status == 405 or status == 501 or (status and status >= 300 and status < 400 and not location)) then
+            _body, status, net_err, resp_headers = self:performHttp(current, "GET", headers, nil, timeout, { redirect = false })
+            location = findHeader(resp_headers, "location")
+        end
+        if net_err ~= nil then
+            return nil, net_err
+        end
+        if not location then
+            return nil, "invalid_link"
+        end
+        local token = Api.extractEmailToken(location)
+        if token then
+            return token, nil
+        end
+        local next_url = location
+        if type(url.absolute) == "function" then
+            local ok_abs, resolved = pcall(url.absolute, current, location)
+            if ok_abs and type(resolved) == "string" and resolved ~= "" then
+                next_url = resolved
+            end
+        end
+        local next_parsed = url.parse(next_url)
+        if not next_parsed or (next_parsed.scheme ~= "http" and next_parsed.scheme ~= "https") or not isSkoobHost(next_parsed.host) then
+            return nil, "invalid_link"
+        end
+        current = next_url
     end
     return nil, "invalid_link"
 end
@@ -372,7 +426,7 @@ function Api:signIn(email, password)
         return nil, status, err
     end
 
-    if type(data.token) ~= "string" or data.token == "" then
+    if type(data) ~= "table" or type(data.token) ~= "string" or data.token == "" then
         return nil, status, "missing_token"
     end
 
@@ -404,7 +458,7 @@ function Api:signInByToken(token)
         return nil, status, err
     end
 
-    if type(data.token) ~= "string" or data.token == "" then
+    if type(data) ~= "table" or type(data.token) ~= "string" or data.token == "" then
         return nil, status, "missing_token"
     end
 
@@ -536,7 +590,7 @@ end
 
 function Api:getStatistics(year, timeout, options)
     return self:authedRequest("GET", "v1/user/statistics", nil, {
-        year = tonumber(year) or tonumber(os.date("%Y")),
+        year = tonumber(year) or tonumber(os.date("%Y", self.now())),
     }, timeout, options)
 end
 
@@ -557,7 +611,7 @@ function Api:getReadingGoal(year, timeout, options)
     return self:authedRequest("GET", "v1/bookshelf", nil, {
         bookshelf_type = "all",
         filter = "reading_goal",
-        year = tostring(year or os.date("%Y")),
+        year = tostring(year or os.date("%Y", self.now())),
         page = 1,
         limit = 1,
     }, timeout, options)

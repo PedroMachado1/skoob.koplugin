@@ -3,14 +3,27 @@ local I18n = require("skoob_i18n")
 local _ = I18n._
 
 local POLL_INTERVAL_SECONDS = 0.25
-local CLIENT_TIMEOUT_SECONDS = 1.0
+local CLIENT_TIMEOUT_SECONDS = 0.5
 local MAX_BODY_BYTES = 8192
+local MAX_HEADERS = 50
 local MAX_LIFETIME_SECONDS = 300
 
 local LinkLogin = {}
 LinkLogin.__index = LinkLogin
 
 local function generateNonce()
+    local fh = io.open("/dev/urandom", "rb")
+    if fh ~= nil then
+        local data = fh:read(16)
+        fh:close()
+        if type(data) == "string" and #data == 16 then
+            local t = {}
+            for i = 1, 16 do
+                t[i] = string.format("%02x", data:byte(i))
+            end
+            return table.concat(t)
+        end
+    end
     math.randomseed(os.time() + math.floor((os.clock() or 0) * 100000))
     local t = {}
     for i = 1, 16 do
@@ -73,16 +86,21 @@ local function sendHttp(client, status, html)
 end
 
 local function detectLocalIp(socket_mod)
+    local udp = nil
     local ok, ip = pcall(function()
-        local udp = socket_mod.udp()
+        udp = socket_mod.udp()
         if not udp then
             return nil
         end
-        udp:setpeername("1.1.1.1", 80)
-        local addr = udp:getsockname()
-        udp:close()
-        return addr
+        local connected, err_peer = udp:setpeername("1.1.1.1", 80)
+        if connected == nil and err_peer ~= nil then
+            return nil
+        end
+        return udp:getsockname()
     end)
+    if udp ~= nil then
+        pcall(function() udp:close() end)
+    end
     if not ok or type(ip) ~= "string" then
         return nil
     end
@@ -100,21 +118,33 @@ local function detectIsKindle()
     return ok and Device ~= nil and type(Device.isKindle) == "function" and Device:isKindle() or false
 end
 
-local function toggleKindleFirewall(exec_fn, action, port)
+local function toggleKindleFirewall(exec_fn, action, port, use_state)
     local p = tonumber(port)
     if not p or p < 1 or p > 65535 or p ~= math.floor(p) then
-        return
+        return false
     end
     local op_in = action == "add" and "-I INPUT" or "-D INPUT"
     local op_out = action == "add" and "-I OUTPUT" or "-D OUTPUT"
-    pcall(exec_fn, string.format(
-        "iptables %s -p tcp --dport %d -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT",
-        op_in, p
-    ))
-    pcall(exec_fn, string.format(
-        "iptables %s -p tcp --sport %d -m conntrack --ctstate ESTABLISHED -j ACCEPT",
-        op_out, p
-    ))
+    local match_in = use_state and "-m state --state NEW,ESTABLISHED" or "-m conntrack --ctstate NEW,ESTABLISHED"
+    local match_out = use_state and "-m state --state ESTABLISHED" or "-m conntrack --ctstate ESTABLISHED"
+    local function execOk(ok, rc)
+        return ok and (rc == 0 or rc == true or rc == nil)
+    end
+    local ok1, rc1 = pcall(exec_fn, string.format("iptables %s -p tcp --dport %d %s -j ACCEPT", op_in, p, match_in))
+    local ok2, rc2 = pcall(exec_fn, string.format("iptables %s -p tcp --sport %d %s -j ACCEPT", op_out, p, match_out))
+    local success = execOk(ok1, rc1) and execOk(ok2, rc2)
+    if not success and action == "add" and not use_state then
+        pcall(exec_fn, string.format("iptables -D INPUT -p tcp --dport %d %s -j ACCEPT", p, match_in))
+        pcall(exec_fn, string.format("iptables -D OUTPUT -p tcp --sport %d %s -j ACCEPT", p, match_out))
+        return toggleKindleFirewall(exec_fn, action, p, true)
+    end
+    if not success then
+        local ok_l, logger = pcall(require, "logger")
+        if ok_l and logger and logger.warn then
+            logger.warn("Skoob: iptables", action, "failed for port", tostring(p), tostring(rc1), tostring(rc2))
+        end
+    end
+    return success, use_state
 end
 
 function LinkLogin:new(deps)
@@ -132,6 +162,7 @@ function LinkLogin:new(deps)
         nonce = deps.nonce or generateNonce(),
         server = nil,
         firewall_port = nil,
+        firewall_use_state = false,
         poll_fn = nil,
         on_link = nil,
         on_timeout = nil,
@@ -154,8 +185,10 @@ function LinkLogin:stop()
     end
     if self.firewall_port ~= nil then
         local port = self.firewall_port
+        local use_state = self.firewall_use_state
         self.firewall_port = nil
-        toggleKindleFirewall(self.exec, "del", port)
+        self.firewall_use_state = false
+        toggleKindleFirewall(self.exec, "del", port, use_state)
     end
     self.on_link = nil
     self.on_timeout = nil
@@ -184,14 +217,25 @@ function LinkLogin:handleClient(client)
 
     local method, path = req_line:match("^(%u+)%s+([^%s?]+)")
     local content_length = 0
+    local header_count = 0
+    local is_chunked = false
     while true do
         local line = client:receive("*l")
         if not line or line == "" then
             break
         end
-        local len = line:match("^[Cc][Oo][Nn][Tt][Ee][Nn][Tt]%-[Ll][Ee][Nn][Gg][Tt][Hh]:%s*(%d+)")
+        header_count = header_count + 1
+        if header_count > MAX_HEADERS then
+            sendHttp(client, "431 Request Header Fields Too Large", buildHtml("<p>Too many headers.</p>"))
+            client:close()
+            return false
+        end
+        local len = line:match("^[Cc][Oo][Nn][Tt][Ee][Nn][Tt]%-[Ll][Ee][Nn][Gg][Tt][Hh]:%s*(%d+)%s*$")
         if len then
             content_length = tonumber(len) or 0
+        end
+        if line:match("^[Tt][Rr][Aa][Nn][Ss][Ff][Ee][Rr]%-[Ee][Nn][Cc][Oo][Dd][Ii][Nn][Gg]:.*chunked") then
+            is_chunked = true
         end
     end
 
@@ -213,13 +257,16 @@ function LinkLogin:handleClient(client)
         return false
     end
 
-    if content_length <= 0 or content_length > MAX_BODY_BYTES then
+    if is_chunked or content_length <= 0 or content_length > MAX_BODY_BYTES then
         sendHttp(client, "400 Bad Request", self:formPage(_("Paste a valid link or token.")))
         client:close()
         return false
     end
 
-    local body = client:receive(content_length)
+    local body, _rec_err, partial = client:receive(content_length)
+    if body == nil and type(partial) == "string" and partial ~= "" then
+        body = partial
+    end
     local link = LinkLogin.parseFormLink(body)
     if not link then
         sendHttp(client, "400 Bad Request", self:formPage(_("Paste a valid link or token.")))
@@ -275,8 +322,9 @@ function LinkLogin:start(on_link, on_timeout)
 
     self.server = server
     if self.is_kindle then
-        toggleKindleFirewall(self.exec, "add", port)
+        local _ok_fw, used_state = toggleKindleFirewall(self.exec, "add", port, false)
         self.firewall_port = port
+        self.firewall_use_state = used_state == true
     end
     self.on_link = on_link
     self.on_timeout = on_timeout
@@ -297,8 +345,10 @@ function LinkLogin:start(on_link, on_timeout)
         end
         local client = self_ref.server:accept()
         if client then
-            local handled = self_ref:handleClient(client)
-            if handled then
+            local ok_h, handled = pcall(self_ref.handleClient, self_ref, client)
+            if not ok_h then
+                pcall(function() client:close() end)
+            elseif handled then
                 return
             end
         end

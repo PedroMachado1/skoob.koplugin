@@ -113,6 +113,26 @@ local function utf8Chars(text)
     return chars
 end
 
+function Canvas.utf8Sub(text, max_chars)
+    local chars = utf8Chars(text)
+    if max_chars == nil or max_chars >= #chars then
+        return table.concat(chars)
+    end
+    if max_chars <= 0 then
+        return ""
+    end
+    return table.concat(chars, "", 1, max_chars)
+end
+
+function Canvas.utf8First(text, fallback)
+    local chars = utf8Chars(text)
+    return chars[1] or fallback or ""
+end
+
+function Canvas.utf8Len(text)
+    return #utf8Chars(text)
+end
+
 function Canvas.textSize(text, face, max_w, bold)
     local clean = Canvas.fixUtf8(tostring(text or ""), "")
     if clean == "" then
@@ -130,8 +150,11 @@ end
 
 function Canvas.ellipsize(text, max_w, face, bold)
     local clean = Canvas.fixUtf8(tostring(text or ""), "")
-    if clean == "" or not max_w or max_w <= 0 then
+    if clean == "" then
         return clean
+    end
+    if not max_w or max_w <= 0 then
+        return ""
     end
     if Canvas.textSize(clean, face, 9999, bold).w <= max_w then
         return clean
@@ -163,7 +186,11 @@ function Canvas.wrapLines(text, max_w, face, max_lines, bold)
     end
     local lines = {}
     local limit = max_lines or 999
+    local paragraphs = {}
     for paragraph in (clean .. "\n"):gmatch("([^\n]*)\n") do
+        paragraphs[#paragraphs + 1] = paragraph
+    end
+    for p_idx, paragraph in ipairs(paragraphs) do
         local trimmed = paragraph:gsub("^%s+", ""):gsub("%s+$", "")
         if trimmed == "" then
             if #lines > 0 and #lines < limit then
@@ -193,6 +220,16 @@ function Canvas.wrapLines(text, max_w, face, max_lines, bold)
             if cur ~= "" then
                 lines[#lines + 1] = cur
                 if #lines >= limit then
+                    local has_more = false
+                    for j = p_idx + 1, #paragraphs do
+                        if paragraphs[j]:match("%S") then
+                            has_more = true
+                            break
+                        end
+                    end
+                    if has_more then
+                        lines[limit] = Canvas.ellipsize(lines[limit] .. " …", max_w, face, bold)
+                    end
                     return lines
                 end
             end
@@ -257,7 +294,7 @@ function Canvas.box(bb, x, y, w, h, opts)
     end
     local fn = paintFn(bb, bcolor, "paintBorder", "paintBorderRGB32")
     if fn then
-        local ok = pcall(fn, bb, math.floor(x), math.floor(y), math.floor(w), math.floor(h), bsize, bcolor, radius > 0 and radius or nil, true)
+        local ok = pcall(fn, bb, math.floor(x), math.floor(y), math.floor(w), math.floor(h), bsize, bcolor, radius > 0 and radius or nil, 1)
         if ok then return end
     end
     Canvas.rect(bb, x, y, w, bsize, bcolor)
@@ -357,6 +394,9 @@ local function invertIconBB(img)
             end
         else
             error("no invert method")
+        end
+        if out ~= ibb and img._bb_disposable and type(ibb.free) == "function" then
+            pcall(function() ibb:free() end)
         end
         img._bb = out
         img._bb_disposable = (out ~= ibb)
@@ -470,6 +510,7 @@ function Canvas.cover(bb, path, image, title, x, y, w, h, pal, opts)
         end)
         if ok and img and type(img.paintTo) == "function" then
             painted = pcall(function() img:paintTo(bb, math.floor(x), math.floor(y)) end)
+            freeWidget(img)
         end
     end
 
@@ -614,7 +655,11 @@ function Canvas.pill(bb, x, y, w, h, label, opts)
     if opts.icon then
         local inv = opts.invert_icon
         if inv == nil then
-            inv = active and (not pal.is_night) or ((not active) and pal.is_night)
+            if pal.is_color and pal.is_night then
+                inv = true
+            else
+                inv = active and (not pal.is_night) or ((not active) and pal.is_night)
+            end
         end
         local iy = y + math.floor((h - icon_sz) / 2)
         if not Canvas.icon(bb, opts.icon, sx, iy, icon_sz, { pal = pal, invert = inv }) then
@@ -653,10 +698,10 @@ function Canvas.circleButton(bb, cx, cy, r, opts)
     })
 
     local icon_sz = opts.icon_size or math.floor(r * 0.92)
-    local inv = active and (not pal.is_night) or ((not active) and pal.is_night)
+    local inv = (pal.is_color and pal.is_night) and true or (active and (not pal.is_night) or ((not active) and pal.is_night))
     local drew_icon = opts.icon and Canvas.icon(bb, opts.icon, cx - math.floor(icon_sz / 2), cy - math.floor(icon_sz / 2), icon_sz, { pal = pal, invert = inv })
     if not drew_icon then
-        local glyph = opts.fallback or (opts.label and tostring(opts.label):sub(1, 1)) or "•"
+        local glyph = opts.fallback or (opts.label and Canvas.utf8First(opts.label, "•")) or "•"
         Canvas.centerText(bb, glyph, x, y, d, d, Theme.face("body"), fg, { bold = true })
     end
 

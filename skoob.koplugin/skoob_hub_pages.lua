@@ -16,8 +16,15 @@ local function stripHtml(text)
     if type(text) ~= "string" then
         return ""
     end
-    local clean = text:gsub("<br%s*/?>", "\n"):gsub("<[^>]+>", "")
-    clean = clean:gsub("&nbsp;", " "):gsub("&amp;", "&"):gsub("&quot;", '"'):gsub("&#39;", "'")
+    local clean = text:gsub("<br%s*/?>", "\n")
+        :gsub("</p%s*>", "\n\n")
+        :gsub("<[^>]+>", "")
+    clean = clean:gsub("&nbsp;", " ")
+        :gsub("&quot;", '"')
+        :gsub("&#39;", "'")
+        :gsub("&lt;", "<")
+        :gsub("&gt;", ">")
+        :gsub("&amp;", "&")
     clean = clean:gsub("[ \t]+", " "):gsub("\n%s+", "\n"):gsub("^%s+", ""):gsub("%s+$", "")
     return clean
 end
@@ -72,6 +79,25 @@ local function looksLikeDate(text)
         or trimmed:match("^%d%d%d%d%-%d%d%-%d%d$") ~= nil
 end
 
+local function extractAboutItem(details, target_type)
+    local about = type(details) == "table" and type(details.about) == "table" and details.about or nil
+    if not about or type(about.items) ~= "table" then
+        return nil
+    end
+    for _i, item in ipairs(about.items) do
+        if type(item) == "table" and tostring(item.type or ""):lower() == target_type then
+            local raw = (type(item.value) == "string" and item.value:gsub("^%s+", ""):gsub("%s+$", "") ~= "") and item.value or item.label
+            if type(raw) == "string" or type(raw) == "number" then
+                local cleaned = tostring(raw):gsub("^%s+", ""):gsub("%s+$", "")
+                if cleaned ~= "" then
+                    return cleaned
+                end
+            end
+        end
+    end
+    return nil
+end
+
 local function extractReadingTime(details, options, pages)
     local about = type(details) == "table" and type(details.about) == "table" and details.about or nil
     if about and type(about.items) == "table" then
@@ -85,6 +111,10 @@ local function extractReadingTime(details, options, pages)
                 end
             end
         end
+    end
+    local typed_rt = extractAboutItem(details, "reading_time")
+    if typed_rt and not looksLikeDate(typed_rt) then
+        return { value = typed_rt, estimated = false }
     end
 
     local calc = type(options) == "table" and type(options.calculated_reading_time) == "table"
@@ -171,6 +201,8 @@ local function drawCenteredState(hub, bb, x, y, w, h, pal, m, opts)
 end
 
 function Pages.drawDisconnected(hub, bb, x, y, w, h, pal, m)
+    hub.max_scroll = 0
+    Scroll.drawScrollbar(hub, bb, 0, 0, pal)
     local mark_sz = Theme.s(64)
     local block_h = mark_sz + m.gap_md + Theme.s(30) + Theme.s(64) + m.gap_lg + Theme.s(46) + m.gap_sm + Theme.s(44)
     local cy = y + math.max(Theme.s(30), math.floor((h - block_h) / 2))
@@ -218,7 +250,7 @@ local function drawCornerBadge(bb, x, y, text, icon_name, pal, align_right, cont
     if icon_name then
         bw = Theme.s(24)
     else
-        bw = math.max(Theme.s(28), Canvas.textSize(text, Theme.face("tiny"), 120, true).w + pad_h * 2)
+        bw = math.max(Theme.s(28), Canvas.textSize(text, Theme.face("tiny"), Theme.s(120), true).w + pad_h * 2)
     end
     local bx = align_right and (container_right - bw - Theme.s(5)) or (x + Theme.s(5))
     Canvas.box(bb, bx, y, bw, bh, {
@@ -236,12 +268,17 @@ local function drawCornerBadge(bb, x, y, text, icon_name, pal, align_right, cont
 end
 
 local function sortedItems(items, sort_key)
-    if type(items) ~= "table" or not sort_key or sort_key == "default" then
-        return items or {}
+    if type(items) ~= "table" then
+        return {}
     end
     local copy = {}
-    for i, item in ipairs(items) do
-        copy[i] = item
+    for _i, item in ipairs(items) do
+        if type(item) == "table" then
+            copy[#copy + 1] = item
+        end
+    end
+    if not sort_key or sort_key == "default" then
+        return copy
     end
     table.sort(copy, function(a, b)
         if sort_key == "title" then
@@ -316,7 +353,7 @@ function Pages.drawShelf(hub, bb, x, y, w, h, pal, m)
     local has_more = (tonumber(shelf.page) or 1) < (tonumber(shelf.total_pages) or 1)
     local footer_h = has_more and Theme.s(54) or Theme.s(12)
     local pad_x = m.pad
-    local inner_w = w - pad_x * 2 - Theme.s(12)
+    local inner_w = w - pad_x * 2 - Theme.s(22)
     local content_x = x + pad_x
     local skey = hub:scrollKey()
     local cur_scroll = hub:getScroll(skey)
@@ -354,10 +391,10 @@ function Pages.drawShelf(hub, bb, x, y, w, h, pal, m)
                 local pw = Canvas.textSize(ptxt, Theme.face("tiny"), right_w, false).w
                 Canvas.vcenterText(bb, ptxt, rx + math.max(0, right_w - pw), ry + Theme.s(42), right_w, Theme.s(20), Theme.face("tiny"), pal.muted)
             end
-            if book.rating and tonumber(book.rating) > 0 then
+            if (tonumber(book.rating) or 0) > 0 then
                 local stxt = Canvas.starsText(book.rating)
                 local sw = Canvas.textSize(stxt, Theme.face("tiny"), right_w, false).w
-                Canvas.vcenterText(bb, stxt, rx + math.max(0, right_w - sw), ry + Theme.s(64), right_w, Theme.s(18), Theme.face("tiny"), pal.star)
+                Canvas.vcenterText(bb, stxt, rx + math.max(0, right_w - sw), ry + Theme.s(64), right_w, Theme.s(18), Theme.face("tiny"), pal.star_text or pal.star)
             end
 
             local tx = content_x + cw + m.gap_md
@@ -503,10 +540,13 @@ function Pages.drawSearch(hub, bb, x, y, w, h, pal, m)
 
     local card_h = Theme.s(110)
     local gap = Theme.s(10)
-    local inner_w = w - pad * 2 - Theme.s(12)
+    local inner_w = w - pad * 2 - Theme.s(22)
     local skey = hub:scrollKey()
     local cur_scroll = hub:getScroll(skey)
+    local act_lbl_global = search.can_link and _("Link") or _("View")
+    local btn_w = math.max(Theme.s(106), Canvas.pillWidth(act_lbl_global, { face = Theme.face("small"), bold = true }))
     local max_scroll, snapped_scroll = Scroll.list(hub, bb, items, x + pad, list_y, inner_w, list_h, cur_scroll, card_h, gap, function(book, ry, _scrollable, idx)
+        if type(book) ~= "table" then return end
         local title = book.title or book.book_title or _("Untitled")
         local author = book.author or ""
         local cover_path = hub.get_cover_fn and hub.get_cover_fn(book) or nil
@@ -520,11 +560,10 @@ function Pages.drawSearch(hub, bb, x, y, w, h, pal, m)
         local cw, ch = m.thumb_w, m.thumb_h
         Canvas.cover(bb, cover_path, nil, title, x + pad + m.gap_sm, ry + math.floor((card_h - ch) / 2), cw, ch, pal, { radius = Theme.s(4) })
 
-        local btn_w = Theme.s(92)
         local btn_h = Theme.s(38)
         local bx = x + pad + inner_w - m.gap_sm - btn_w
         local by = ry + math.floor((card_h - btn_h) / 2)
-        local act_lbl = search.can_link and _("Link") or _("View")
+        local act_lbl = act_lbl_global
         Canvas.pill(bb, bx, by, btn_w, btn_h, act_lbl, {
             active = search.can_link == true,
             pal = pal,
@@ -573,20 +612,24 @@ local function drawMonthlyChart(bb, items, x, y, w, h, pal, m)
         radius = m.radius,
     })
     local max_count = 0
+    local safe_items = {}
     for _i, entry in ipairs(items) do
-        local c = tonumber(entry.count) or 0
-        if c > max_count then max_count = c end
+        if type(entry) == "table" then
+            safe_items[#safe_items + 1] = entry
+            local c = tonumber(entry.count) or 0
+            if c > max_count then max_count = c end
+        end
     end
-    local n = #items
+    local n = #safe_items
     if n == 0 then return end
     local inner_w = w - m.pad * 2
-    local gap = Theme.s(4)
-    local col_w = math.max(Theme.s(14), math.floor((inner_w - gap * (n - 1)) / n))
-    local bar_w = math.max(Theme.s(8), math.floor(col_w * 0.66))
+    local gap = n > 16 and math.max(1, Theme.s(2)) or Theme.s(4)
+    local col_w = math.max(Theme.s(4), math.floor((inner_w - gap * (n - 1)) / n))
+    local bar_w = math.max(Theme.s(3), math.floor(col_w * 0.66))
     local max_bar_h = math.max(Theme.s(36), h - Theme.s(54))
     local base_y = y + h - Theme.s(28)
 
-    for idx, entry in ipairs(items) do
+    for idx, entry in ipairs(safe_items) do
         local c = tonumber(entry.count) or 0
         local cx = x + m.pad + (idx - 1) * (col_w + gap)
         local bx = cx + math.floor((col_w - bar_w) / 2)
@@ -596,7 +639,7 @@ local function drawMonthlyChart(bb, items, x, y, w, h, pal, m)
         if c > 0 then
             Canvas.centerText(bb, tostring(c), cx, by - Theme.s(19), col_w, Theme.s(18), Theme.face("tiny"), pal.ink, { bold = true })
         end
-        local lbl = tostring(entry.title or ""):sub(1, 3)
+        local lbl = Canvas.utf8Sub(tostring(entry.title or ""), 3)
         Canvas.centerText(bb, lbl, cx, base_y + Theme.s(5), col_w, Theme.s(20), Theme.face("tiny"), c > 0 and pal.ink or pal.muted, { bold = c > 0 })
     end
 end
@@ -605,11 +648,18 @@ function Pages.drawProfile(hub, bb, x, y, w, h, pal, m)
     local user = hub.user or {}
     local stats = hub.stats
     local pad = m.pad
-    local inner_w = w - pad * 2 - Theme.s(12)
+    local inner_w = w - pad * 2 - Theme.s(22)
     local px = x + pad
 
     local has_secondary = stats and (stats.ratings_count ~= nil or stats.reviews_count ~= nil)
-    local genres = (stats and type(stats.most_read_genres) == "table") and stats.most_read_genres or {}
+    local genres = {}
+    if stats and type(stats.most_read_genres) == "table" then
+        for _i, g in ipairs(stats.most_read_genres) do
+            if type(g) == "table" then
+                genres[#genres + 1] = g
+            end
+        end
+    end
     local has_rhythm = stats and stats.reading_rhythm and stats.reading_rhythm ~= ""
     local has_months = stats and type(stats.month_reads) == "table" and #stats.month_reads > 0
     local show_genres = math.min(3, #genres)
@@ -672,9 +722,9 @@ function Pages.drawProfile(hub, bb, x, y, w, h, pal, m)
             local pct_num = math.floor((tonumber(stats.goal_pct) or 0) + 0.5)
             local pct = math.max(0, math.min(1, (tonumber(stats.goal_pct) or 0) / 100))
             local pct_str = tostring(pct_num) .. "%"
-            local pct_w = math.max(Theme.s(74), Canvas.textSize(pct_str, Theme.face("title"), 120, true).w + Theme.s(6))
+            local pct_w = math.max(Theme.s(74), Canvas.textSize(pct_str, Theme.face("title"), Theme.s(120), true).w + Theme.s(6))
             Canvas.vcenterText(bb, _("Annual Reading Goal") .. " • " .. tostring(year), px + g_pad, cy + Theme.s(12), g_inner - pct_w, Theme.s(24), Theme.face("small"), pal.ink, { bold = true })
-            Canvas.vcenterText(bb, pct_str, px + g_pad + g_inner - pct_w, cy + Theme.s(10), pct_w, Theme.s(30), Theme.face("title"), pal.is_color and pal.accent or pal.ink, { bold = true })
+            Canvas.vcenterText(bb, pct_str, px + g_pad + g_inner - pct_w, cy + Theme.s(10), pct_w, Theme.s(30), Theme.face("title"), pal.ink, { bold = true })
 
             Canvas.vcenterText(bb, tostring(stats.goal_books or ""), px + g_pad, cy + Theme.s(42), g_inner, Theme.s(24), Theme.face("body"), pal.ink, { bold = true })
             local pages_line = (stats.goal_read_pages and stats.goal_total_pages)
@@ -697,7 +747,7 @@ function Pages.drawProfile(hub, bb, x, y, w, h, pal, m)
         else
             Canvas.vcenterText(bb, _("Annual Reading Goal") .. " • " .. tostring(year), px + g_pad, cy + Theme.s(12), g_inner, Theme.s(24), Theme.face("small"), pal.ink, { bold = true })
             local msg = hub.profile_offline and _("Offline. Connect to load reading stats.") or _("No goal data available yet.")
-            Canvas.vcenterText(bb, msg, px + g_pad, cy + Theme.s(54), g_inner, Theme.s(28), Theme.face("small"), pal.ink)
+            Canvas.textBox(bb, msg, px + g_pad, cy + Theme.s(46), g_inner, 2, Theme.s(20), Theme.face("small"), pal.ink)
             if hub.profile_offline and hub.on_profile_refresh then
                 local bw = Theme.s(140)
                 Canvas.pill(bb, px + g_pad, cy + Theme.s(92), bw, Theme.s(36), _("Try again"), { active = true, pal = pal, face = Theme.face("tiny") })
@@ -777,7 +827,7 @@ function Pages.drawProfile(hub, bb, x, y, w, h, pal, m)
                 if g.count ~= nil and tonumber(g.count) then meta_parts[#meta_parts + 1] = tostring(math.floor(tonumber(g.count))) end
                 if g.percentage ~= nil and tonumber(g.percentage) then meta_parts[#meta_parts + 1] = tostring(math.floor(tonumber(g.percentage) + 0.5)) .. "%" end
                 local meta_txt = table.concat(meta_parts, " • ")
-                local meta_w = meta_txt ~= "" and (Canvas.textSize(meta_txt, Theme.face("tiny"), 120, false).w + Theme.s(8)) or 0
+                local meta_w = meta_txt ~= "" and (Canvas.textSize(meta_txt, Theme.face("tiny"), Theme.s(120), false).w + Theme.s(8)) or 0
                 Canvas.vcenterText(bb, tostring(g.title or ""), px, cy, math.max(Theme.s(80), inner_w - meta_w), Theme.s(22), Theme.face("small"), pal.ink, { bold = true })
                 if meta_txt ~= "" then
                     Canvas.vcenterText(bb, meta_txt, px + inner_w - meta_w, cy, meta_w, Theme.s(22), Theme.face("tiny"), pal.ink)
@@ -828,9 +878,10 @@ function Pages.drawQueue(hub, bb, x, y, w, h, pal, m)
     local list_y = top_y + btn_h + m.gap_md
     local list_h = math.max(Theme.s(80), y + h - list_y)
     local row_h = Theme.s(66)
-    local inner_w = w - pad * 2 - Theme.s(12)
+    local inner_w = w - pad * 2 - Theme.s(22)
     local skey = hub:scrollKey()
     local max_scroll, snapped_scroll = Scroll.list(hub, bb, outbox, x + pad, list_y, inner_w, list_h, hub:getScroll(skey), row_h, 0, function(entry, ry, _scrollable, idx, count)
+        if type(entry) ~= "table" then return end
         local kind = tostring(entry.type or entry.kind or "update")
         local has_text = type(entry.text) == "string" and entry.text ~= ""
         local title = tostring(entry.title or (entry.edition_id and ("#" .. tostring(entry.edition_id))) or kind)
@@ -889,23 +940,26 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     local details = data.details or {}
     local options = data.options or {}
     local pad = m.pad
-    local inner_w = w - pad * 2 - Theme.s(12)
+    local inner_w = w - pad * 2 - Theme.s(22)
     local px = x + pad
 
     local title = details.title or book.title or book.book_title or _("Untitled")
     local subtitle = type(details.subtitle) == "string" and details.subtitle or ""
-    local author = details.author or book.author or ""
+    local author = (type(details.author) == "string" and details.author ~= "" and details.author)
+        or (type(details.authors) == "table" and type(details.authors.items) == "table" and type(details.authors.items[1]) == "table" and details.authors.items[1].name)
+        or book.author
+        or ""
     local publisher = details.publisher or options.publisher_name or options.publisher or book.publisher
     local pages = tonumber(details.pages or options.pages or book.pages)
-    local year = details.year or options.year or book.year
+    local year = details.year or options.year or book.year or extractAboutItem(details, "year")
     local isbn = details.isbn13 or details.isbn10
     local status = data.status or options.status or book.status
     local rating = tonumber(data.rating or options.rating or book.rating) or 0
     local community = extractCommunityRating(details)
     local reading_time = extractReadingTime(details, options, pages)
     local synopsis = extractSynopsis(details)
-    local is_long = #synopsis > SYNOPSIS_SHORT
-    local shown_syn = (not data.expanded and is_long) and (Canvas.fixUtf8(synopsis:sub(1, SYNOPSIS_SHORT), "") .. "…") or synopsis
+    local is_long = Canvas.utf8Len(synopsis) > SYNOPSIS_SHORT
+    local shown_syn = (not data.expanded and is_long) and (Canvas.utf8Sub(synopsis, SYNOPSIS_SHORT) .. "…") or synopsis
     local syn_lines = synopsis ~= "" and Canvas.wrapLines(shown_syn, inner_w, Theme.face("small"), data.expanded and 30 or 6) or {}
     local syn_line_h = Theme.s(22)
     local history = type(data.history) == "table" and data.history or {}
@@ -988,7 +1042,15 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     if #syn_lines > 0 then
         total_h = total_h + Theme.s(28) + (#syn_lines * syn_line_h) + (is_long and Theme.s(36) or 0) + m.gap_md
     end
-    total_h = total_h + Theme.s(28) + math.max(1, #history) * Theme.s(74) + m.gap_lg
+    local hist_total_h = 0
+    for _i, entry in ipairs(history) do
+        if type(entry) == "table" then
+            local has_body = type(entry.text) == "string" and entry.text ~= ""
+            hist_total_h = hist_total_h + (has_body and Theme.s(68) or Theme.s(36)) + m.gap_sm
+        end
+    end
+    if #history == 0 then hist_total_h = Theme.s(28) end
+    total_h = total_h + Theme.s(28) + m.gap_xs + hist_total_h + m.gap_lg
 
     local skey = hub:scrollKey()
     local info = Scroll.compute(total_h, h, Theme.s(64))
@@ -1046,7 +1108,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
             ty = ty + Theme.s(33)
         end
         if rating > 0 then
-            Canvas.vcenterText(bb, Canvas.starsText(rating), tx, ty, tw, Theme.s(20), Theme.face("small"), pal.star)
+            Canvas.vcenterText(bb, Canvas.starsText(rating), tx, ty, tw, Theme.s(20), Theme.face("small"), pal.star_text or pal.star)
             ty = ty + Theme.s(22)
         end
         if data.progress_pct ~= nil then
@@ -1228,7 +1290,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
                 local content_top = cy + math.floor((rating_card_h - Theme.s(76)) / 2)
                 Canvas.centerText(bb, avg_str, lx, content_top, left_w, Theme.s(36), Theme.face("title"), pal.ink, { bold = true })
                 if community.average and community.average > 0 then
-                    Canvas.centerText(bb, Canvas.starsText(community.average), lx, content_top + Theme.s(34), left_w, Theme.s(20), Theme.face("small"), pal.star)
+                    Canvas.centerText(bb, Canvas.starsText(community.average), lx, content_top + Theme.s(34), left_w, Theme.s(20), Theme.face("small"), pal.star_text or pal.star)
                 end
                 if community.total_label ~= "" then
                     Canvas.centerText(bb, community.total_label, lx, content_top + Theme.s(54), left_w, Theme.s(20), Theme.face("tiny"), pal.muted)
@@ -1237,11 +1299,17 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
 
                 local bx = px + left_w + m.gap_sm + m.gap_md
                 local bw_total = math.max(Theme.s(80), px + inner_w - bx - m.gap_md)
+                local count_bars = math.min(5, #community.items)
                 local label_w = Theme.s(46)
+                for idx = 1, count_bars do
+                    local lbl_txt = community.items[idx].label .. " ★"
+                    local measured = Canvas.textSize(lbl_txt, Theme.face("tiny"), Theme.s(140), true).w + Theme.s(6)
+                    if measured > label_w then label_w = measured end
+                end
+                label_w = math.min(math.floor(bw_total * 0.42), label_w)
                 local pct_w = Theme.s(42)
                 local bar_w = math.max(Theme.s(40), bw_total - label_w - pct_w - Theme.s(8))
                 local bar_row_h = Theme.s(18)
-                local count_bars = math.min(5, #community.items)
                 local by_start = cy + math.floor((rating_card_h - count_bars * bar_row_h) / 2)
                 for idx = 1, count_bars do
                     local entry = community.items[idx]
@@ -1257,7 +1325,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
                 local rtx = lx + Theme.s(70)
                 local rtw = math.max(Theme.s(80), inner_w - Theme.s(90))
                 if community.average and community.average > 0 then
-                    Canvas.vcenterText(bb, Canvas.starsText(community.average), rtx, cy + Theme.s(14), rtw, Theme.s(22), Theme.face("small"), pal.star)
+                    Canvas.vcenterText(bb, Canvas.starsText(community.average), rtx, cy + Theme.s(14), rtw, Theme.s(22), Theme.face("small"), pal.star_text or pal.star)
                 end
                 local sub = community.total_label ~= "" and community.total_label or _("Community rating")
                 Canvas.vcenterText(bb, sub, rtx, cy + Theme.s(38), rtw, Theme.s(20), Theme.face("tiny"), pal.muted)
@@ -1303,20 +1371,25 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         end
     else
         for idx, entry in ipairs(history) do
-            local eh = Theme.s(68)
+            if type(entry) == "table" then
+            local body = type(entry.text) == "string" and entry.text or ""
+            local eh = body ~= "" and Theme.s(68) or Theme.s(36)
             if cy + eh > y and cy < y + h then
                 Canvas.box(bb, px, cy, inner_w, eh, { background = pal.bg, border_color = pal.border, border_size = 1, radius = m.radius })
                 local hinfo = type(entry.history) == "table" and entry.history or {}
                 local parts = {}
-                if entry.date and tostring(entry.date) ~= "" then parts[#parts + 1] = tostring(entry.date) end
+                local entry_date = (entry.date and tostring(entry.date) ~= "" and tostring(entry.date))
+                    or (entry.time_since_posted and tostring(entry.time_since_posted) ~= "" and tostring(entry.time_since_posted))
+                    or nil
+                if entry_date then parts[#parts + 1] = entry_date end
                 if hinfo.pages_count and tostring(hinfo.pages_count) ~= "" then
                     parts[#parts + 1] = tostring(hinfo.pages_count)
                 elseif hinfo.progress ~= nil then
                     parts[#parts + 1] = tostring(hinfo.progress) .. "%"
                 end
-                Canvas.vcenterText(bb, table.concat(parts, " • "), px + m.gap_sm, cy + Theme.s(6), inner_w - m.gap_sm * 2, Theme.s(20), Theme.face("tiny"), pal.ink, { bold = true })
+                local hdr_y = body ~= "" and (cy + Theme.s(6)) or (cy + math.floor((eh - Theme.s(20)) / 2))
+                Canvas.vcenterText(bb, table.concat(parts, " • "), px + m.gap_sm, hdr_y, inner_w - m.gap_sm * 2, Theme.s(20), Theme.face("tiny"), pal.ink, { bold = true })
 
-                local body = type(entry.text) == "string" and entry.text or ""
                 if body ~= "" then
                     local masked = entry.is_spoiler and not data.revealed_spoilers[idx]
                     local shown = masked and ("⚠ " .. _("Spoiler — tap to reveal")) or body
@@ -1330,6 +1403,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
                 end
             end
             cy = cy + eh + m.gap_sm
+            end
         end
     end
 
@@ -1339,7 +1413,7 @@ end
 function Pages.drawQuotes(hub, bb, data, x, y, w, h, pal, m)
     data = data or {}
     local pad = m.pad
-    local inner_w = w - pad * 2 - Theme.s(12)
+    local inner_w = w - pad * 2 - Theme.s(22)
     local px = x + pad
     local local_items = type(data.local_items) == "table" and data.local_items or {}
     local remote_items = type(data.remote_items) == "table" and data.remote_items or {}
@@ -1379,7 +1453,7 @@ function Pages.drawQuotes(hub, bb, data, x, y, w, h, pal, m)
 
     local pending_count = 0
     for _i, item in ipairs(local_items) do
-        if not item.synced then
+        if type(item) == "table" and not item.synced and not item.skipped and not item.pending_delete then
             pending_count = pending_count + 1
         end
     end
@@ -1436,13 +1510,14 @@ function Pages.drawQuotes(hub, bb, data, x, y, w, h, pal, m)
             or (data.offline
                 and _("Offline. Connect to load your quotes from Skoob.")
                 or _("You have not posted any quotes for this book yet."))
-        Canvas.centerText(bb, empty_msg, px, top_y + Theme.s(20), inner_w, Theme.s(64), Theme.face("small"), pal.muted)
+        Canvas.textBox(bb, empty_msg, px, top_y + Theme.s(28), inner_w, 3, Theme.s(22), Theme.face("small"), pal.muted, { align = "center" })
         hub.max_scroll = 0
         hub:setScroll(skey, 0)
+        Scroll.drawScrollbar(hub, bb, 0, 0, pal)
         return
     end
 
-    local card_h = Theme.s(112)
+    local card_h = Theme.s(122)
     local card_gap = m.gap_sm
     local max_scroll, snapped_scroll = Scroll.list(hub, bb, items, px, top_y, inner_w, list_h, hub:getScroll(skey), card_h, card_gap, function(entry, ry, _scrollable, idx, _count)
         Canvas.box(bb, px, ry, inner_w, card_h, {
@@ -1464,13 +1539,13 @@ function Pages.drawQuotes(hub, bb, data, x, y, w, h, pal, m)
             if loc then meta_parts[#meta_parts + 1] = loc end
             meta_parts[#meta_parts + 1] = Quotes.colorLabel(entry.color)
             local meta_str = table.concat(meta_parts, " • ")
-            Canvas.vcenterText(bb, meta_str, tx, ry + Theme.s(52), math.max(Theme.s(60), tw - st_w - m.gap_xs), Theme.s(20), Theme.face("tiny"), pal.muted)
+            Canvas.vcenterText(bb, meta_str, tx, ry + Theme.s(54), math.max(Theme.s(60), tw - st_w - m.gap_xs), Theme.s(20), Theme.face("tiny"), pal.muted)
 
             if entry.note and entry.note ~= "" then
-                Canvas.vcenterText(bb, entry.note, tx, ry + Theme.s(76), math.max(Theme.s(60), tw - st_w - m.gap_xs), Theme.s(22), Theme.face("tiny"), pal.ink)
+                Canvas.vcenterText(bb, entry.note, tx, ry + Theme.s(80), math.max(Theme.s(60), tw - st_w - m.gap_xs), Theme.s(22), Theme.face("tiny"), pal.ink)
             end
 
-            Canvas.pill(bb, px + inner_w - m.gap_sm - st_w, ry + card_h - Theme.s(34), st_w, Theme.s(26), status_txt, {
+            Canvas.pill(bb, px + inner_w - m.gap_sm - st_w, ry + card_h - Theme.s(36), st_w, Theme.s(26), status_txt, {
                 active = not entry.synced,
                 pal = pal,
                 face = Theme.face("tiny"),
@@ -1481,18 +1556,18 @@ function Pages.drawQuotes(hub, bb, data, x, y, w, h, pal, m)
             end, "quotes:local:" .. tostring(idx))
         else
             local quote_txt = "“" .. tostring(entry.title or "") .. "”"
-            Canvas.textBox(bb, quote_txt, tx, ry + Theme.s(8), tw, 2, Theme.s(20), Theme.face("small"), pal.ink)
+            Canvas.textBox(bb, quote_txt, tx, ry + Theme.s(8), tw, 2, Theme.s(19), Theme.face("small"), pal.ink)
 
             local desc = type(entry.description) == "string" and entry.description or ""
             if desc ~= "" then
-                Canvas.textBox(bb, desc, tx, ry + Theme.s(52), tw, 2, Theme.s(18), Theme.face("tiny"), pal.muted)
+                Canvas.textBox(bb, desc, tx, ry + Theme.s(50), tw, 2, Theme.s(17), Theme.face("tiny"), pal.muted)
             end
 
             local meta_parts = { Quotes.colorLabel(entry.color) }
             if entry.time_since_posted and entry.time_since_posted ~= "" then
                 meta_parts[#meta_parts + 1] = entry.time_since_posted
             end
-            Canvas.vcenterText(bb, table.concat(meta_parts, " • "), tx, ry + card_h - Theme.s(28), tw, Theme.s(20), Theme.face("tiny"), pal.muted)
+            Canvas.vcenterText(bb, table.concat(meta_parts, " • "), tx, ry + card_h - Theme.s(26), tw, Theme.s(18), Theme.face("tiny"), pal.muted)
 
             Canvas.hit(hub, px, ry, inner_w, card_h, function()
                 if data.on_remote_tap then data.on_remote_tap(entry) end
@@ -1509,7 +1584,7 @@ end
 function Pages.drawSettings(hub, bb, data, x, y, w, h, pal, m)
     local rows = (data and data.rows) or hub.settings_rows or {}
     local pad = m.pad
-    local inner_w = w - pad * 2 - Theme.s(12)
+    local inner_w = w - pad * 2 - Theme.s(22)
     local row_h = Theme.s(60)
     local skey = hub:scrollKey()
 

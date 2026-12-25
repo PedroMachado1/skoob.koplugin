@@ -117,7 +117,7 @@ function Scroll.drawScrollbar(view, bb, max_scroll, scroll, pal)
     local margin = Theme.s(6)
     local track_w = math.max(1, Theme.s(1))
     local thumb_w = math.max(track_w + 2, Theme.s(6))
-    local touch_w = math.max(Theme.s(30), 28)
+    local touch_w = math.max(Theme.s(26), 24)
     local thumb_x = b.x + b.w - margin - thumb_w
     local track_x = thumb_x + math.floor((thumb_w - track_w) / 2)
     local track_y = b.y + margin

@@ -3,6 +3,7 @@
 *.zip
 handoff.md
 docs/superpowers/
+screenshots/
 
 # OS & editor files
 .DS_Store

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/versão-2.9.0-black.svg" alt="Versão 2.9.0" />
+  <img src="https://img.shields.io/badge/versão-3.0.0-black.svg" alt="Versão 3.0.0" />
   <img src="https://img.shields.io/badge/plataforma-KOReader-green.svg" alt="KOReader" />
   <img src="https://img.shields.io/badge/licença-MIT-blue.svg" alt="Licença MIT" />
 </p>
@@ -63,6 +63,13 @@
   </p>
 </details>
 
+### 🆕 Novidades da v3.0.0
+
+- **Auditoria completa e validação ao vivo:** compatibilidade com os schemas reais da API de produção do Skoob (`authors`/`genres` em `{ items }`, `about.items` por `type` para ano/tempo de leitura, `time_since_posted` no histórico e citações próprias via `user.is_my_profile` + `item.text`).
+- **Sincronização, auth e fila mais resilientes:** proteção contra portal cativo, normalização de refresh 403, limpeza de dados ao trocar de conta ou desvincular, proteção contra regressão de `rereading`, eliminação de *poison pills* na fila, `pending_delete` para exclusões offline de citações, preservação de itens adicionados durante o flush e validação estrita de datas/JWT.
+- **Metadados, capas, Z-Library e i18n:** evento `BookMetadataChanged`, gêneros separados por quebra de linha em `keywords`, validação de magic bytes/cabeçalhos nas capas, retry seguro no Z-Library, traduções avaliadas em tempo de renderização (sem cache no `require`) e fallback `conntrack`/`state` no `iptables` do login por link.
+- **Polimento e-ink e testes:** remoção da dupla inversão no modo noturno monocromático (delegado ao KOReader), melhor contraste/espaçamento de cards e barras de avaliação, helpers UTF-8 e 13 novos grupos de testes de regressão.
+
 ### 🆕 Novidades da v2.9.0
 
 - **Citações (destaques ↔ Skoob):** envie destaques direto do menu de seleção do KOReader (**Citar no Skoob**) com modal de prévia/edição, cor do card (7 cores do Skoob mapeadas a partir da cor do destaque) e comentário opcional.
@@ -109,6 +116,13 @@
 - **Profile & Annual Goal:** annual reading goal pace, Pagemeter, daily streak, average rating, yearly ratings/reviews, monthly chart, and top 3 genres.
 - **Built for e-ink:** high-contrast direct `paintTo` UI, smooth scrolling, compact reader popup, `night_mode`, top-edge swipe to open KOReader/ZenOS controls, and optional **Z-Library** integration (`zlibrary.koplugin`).
 - **Dispatcher actions:** `skoob_open_panel`, `skoob_open_shelf`, `skoob_open_profile`, `skoob_sync_now`, `skoob_link_book`, `skoob_set_status` — great for gestures and launchers like ZenOS or SimpleUI.
+
+### 🆕 What's new in v3.0.0
+
+- **Full audit & live API verification:** fixed compatibility with real production Skoob API schemas (`authors`/`genres` `{ items }` wrappers, `about.items` lookup by `type` for year/reading time, `time_since_posted` history entries, and own-quote detection via `user.is_my_profile` + `item.text`).
+- **Hardened sync, auth & offline queue:** captive-portal HTML detection, normalized 403 refresh handling, stale state cleanup on account switch/unlink, `rereading` 404 protection, queue poison-pill removal, offline quote `pending_delete` guard, mid-flush append preservation, and strict date/JWT validation.
+- **Metadata, covers, Z-Library & i18n:** `BookMetadataChanged` broadcast, newline-separated `keywords`, image magic-byte/header checks for covers, resilient Z-Library search fallback, lazy translation evaluation at render time, and `conntrack`/`state` `iptables` fallback for link login.
+- **E-ink polish & regression tests:** removed monochrome night-mode double inversion (delegated to KOReader), improved card/rating-bar spacing and contrast, UTF-8 canvas helpers, and 13 new regression test groups.
 
 ### 🆕 What's new in v2.9.0
 

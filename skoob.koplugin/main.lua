@@ -39,17 +39,25 @@ local SEARCH_MIN_LENGTH = 2
 local STATS_TTL_SECONDS = 1800
 
 local STATUSES = {
-    { key = "reading", label = _("Reading") },
-    { key = "read", label = _("Read") },
-    { key = "want_to_read", label = _("Want to read") },
-    { key = "rereading", label = _("Rereading") },
-    { key = "abandoned", label = _("Abandoned") },
+    { key = "reading", label_key = "Reading" },
+    { key = "read", label_key = "Read" },
+    { key = "want_to_read", label_key = "Want to read" },
+    { key = "rereading", label_key = "Rereading" },
+    { key = "abandoned", label_key = "Abandoned" },
 }
+
+local function localizedStatuses()
+    local out = {}
+    for _i, item in ipairs(STATUSES) do
+        out[#out + 1] = { key = item.key, label = _(item.label_key) }
+    end
+    return out
+end
 
 local function statusLabel(key)
     for _i, item in ipairs(STATUSES) do
         if item.key == key then
-            return item.label
+            return _(item.label_key)
         end
     end
     return key or _("No status")
@@ -79,16 +87,17 @@ local function extractIsbn(raw_identifiers)
     if type(raw_identifiers) ~= "string" or raw_identifiers == "" then
         return nil
     end
-    local digits = raw_identifiers:gsub("[^%dXx]", "")
-    local isbn13 = digits:match("(97[89]%d%d%d%d%d%d%d%d%d%d)")
-    if isbn13 then
-        return isbn13
+    local isbn10 = nil
+    for token in raw_identifiers:gmatch("[^%s,;]+") do
+        local clean = token:gsub("-", ""):upper()
+        if clean:match("^97[89]%d%d%d%d%d%d%d%d%d%d$") then
+            return clean
+        end
+        if isbn10 == nil and clean:match("^%d%d%d%d%d%d%d%d%d[%dX]$") then
+            isbn10 = clean
+        end
     end
-    local isbn10 = raw_identifiers:match("(%d%d%d%d%d%d%d%d%d[%dXx])")
-    if isbn10 then
-        return isbn10
-    end
-    return nil
+    return isbn10
 end
 
 function Skoob:init()
@@ -104,8 +113,10 @@ function Skoob:init()
     self.push_task = nil
     self.interval_task = nil
     self.cover_task = nil
+    self.load_more_task = nil
     self.auth_notified = false
     self.link_login = nil
+    self.link_login_widget = nil
     self.active_hub = nil
     self.session_opened_at = nil
     self.opened_as_finished = false
@@ -161,12 +172,25 @@ function Skoob:registerHighlightAction()
                 end
                 local link = self:currentLink()
                 local pageno = (ann and (ann.pageno or ann.page)) or sel.pageno or sel.page
+                if pageno == nil and self.ui and self.ui.document and type(self.ui.document.getCurrentPage) == "function" then
+                    local ok_p, cur_p = pcall(self.ui.document.getCurrentPage, self.ui.document)
+                    if ok_p and cur_p ~= nil then
+                        pageno = cur_p
+                    end
+                end
+                local chapter = (ann and ann.chapter) or sel.chapter
+                if (chapter == nil or chapter == "") and pageno ~= nil and self.ui and self.ui.toc and type(self.ui.toc.getTocTitleByPage) == "function" then
+                    local ok_c, title = pcall(self.ui.toc.getTocTitleByPage, self.ui.toc, tonumber(pageno))
+                    if ok_c and type(title) == "string" and title ~= "" then
+                        chapter = title
+                    end
+                end
                 local item = {
                     text = raw_text,
                     note = ann and ann.note or "",
                     color = (ann and ann.color) or (this and this._fallback_color) or nil,
                     pageno = tonumber(pageno),
-                    chapter = (ann and ann.chapter) or sel.chapter,
+                    chapter = chapter,
                 }
                 local norm = Quotes.normalizeAnnotation(item, self.settings:defaultQuoteColor())
                 if type(this.onClose) == "function" then
@@ -412,6 +436,14 @@ end
 function Skoob:handleAuthExpired()
     self.settings:set("access_token", nil)
     self.settings:set("refresh_token", nil)
+    self:cancelAllTasks()
+    if self.active_hub then
+        self.active_hub:cancelCoverQueue()
+        self.active_hub:update({
+            connected = false,
+            page_stack = {},
+        })
+    end
     if not self.auth_notified then
         self.auth_notified = true
         self:notify(_("Skoob session expired. Please sign in again in the Skoob Panel."), 4)
@@ -436,6 +468,7 @@ function Skoob:cancelAllTasks()
     self.push_task = self:cancelTask(self.push_task)
     self.interval_task = self:cancelTask(self.interval_task)
     self.cover_task = self:cancelTask(self.cover_task)
+    self.load_more_task = self:cancelTask(self.load_more_task)
 end
 
 function Skoob:scheduleCoverDownload(edition_id, cover_url)
@@ -466,7 +499,9 @@ function Skoob:schedulePush()
     self.push_task = self:cancelTask(self.push_task)
     self.push_task = function()
         self.push_task = nil
-        self:syncCurrentBook({ silent = true })
+        if self.settings:isEnabled("auto_sync", true) then
+            self:syncCurrentBook({ silent = true })
+        end
     end
     UIManager:scheduleIn(PUSH_DEBOUNCE_SECONDS, self.push_task)
 end
@@ -474,6 +509,16 @@ end
 function Skoob:scheduleIntervalSync()
     self.interval_task = self:cancelTask(self.interval_task)
     if not self.settings:isConnected() or not self.settings:isEnabled("auto_sync", true) then
+        return
+    end
+    local link = self:currentLink()
+    if link == nil then
+        return
+    end
+    local skip_auto = link.status == "read"
+        or link.status == "abandoned"
+        or (self.opened_as_finished and link.status ~= "rereading")
+    if skip_auto then
         return
     end
 
@@ -535,6 +580,7 @@ function Skoob:syncKoreaderSummaryIfChanged(opts)
     local link_dirty = false
 
     if summary.skoob_status ~= nil and summary.skoob_status ~= link.last_koreader_status then
+        local status_ok = false
         if summary.skoob_status == "read" and link.status ~= "read" then
             local dates = self.settings:isEnabled("sync_reading_dates", true)
                 and self:localReadingDates(self.digest, {
@@ -547,33 +593,53 @@ function Skoob:syncKoreaderSummaryIfChanged(opts)
             result.finished_res = self.sync:syncFinishedBook(self.digest, {
                 started_at = dates.started_at,
                 finished_at = dates.finished_at,
+                mode = (link.status == "rereading") and "reread" or "sync",
                 sync_dates = self.settings:isEnabled("sync_reading_dates", true),
                 rating = summary.rating,
                 offline = offline,
                 timeout = timeout,
             })
-            result.synced_finished = true
+            local st = result.finished_res and result.finished_res.state
+            status_ok = (st == "sent" or st == "queued" or st == "unchanged")
+            if status_ok then
+                result.synced_finished = true
+                self.interval_task = self:cancelTask(self.interval_task)
+            end
         elseif summary.skoob_status == "abandoned" and link.status ~= "abandoned" then
             result.status_res = self.sync:setStatus(self.digest, "abandoned", {
                 offline = offline,
                 timeout = timeout,
             })
+            local st = result.status_res and result.status_res.state
+            status_ok = (st == "sent" or st == "queued" or st == "unchanged")
+            if status_ok then
+                self.interval_task = self:cancelTask(self.interval_task)
+            end
+        else
+            status_ok = true
         end
-        link = self.settings:getLink(self.digest) or link
-        link.last_koreader_status = summary.skoob_status
-        link_dirty = true
+        if status_ok then
+            link = self.settings:getLink(self.digest) or link
+            link.last_koreader_status = summary.skoob_status
+            link_dirty = true
+        end
     end
 
     if summary.rating ~= nil and summary.rating ~= link.last_koreader_rating then
+        local rating_ok = true
         if summary.rating ~= tonumber(link.rating) then
             result.rating_res = self.sync:setRating(self.digest, summary.rating, {
                 offline = offline,
                 timeout = timeout,
             })
+            local st = result.rating_res and result.rating_res.state
+            rating_ok = (st == "sent" or st == "queued" or st == "unchanged")
             link = self.settings:getLink(self.digest) or link
         end
-        link.last_koreader_rating = summary.rating
-        link_dirty = true
+        if rating_ok then
+            link.last_koreader_rating = summary.rating
+            link_dirty = true
+        end
     end
 
     if link_dirty then
@@ -656,6 +722,22 @@ function Skoob:stopLinkLogin()
         self.link_login:stop()
         self.link_login = nil
     end
+    if self.link_login_widget ~= nil then
+        local w = self.link_login_widget
+        self.link_login_widget = nil
+        w._skoob_handled = true
+        pcall(function() UIManager:close(w) end)
+    end
+end
+
+function Skoob:onExit()
+    self:cancelAllTasks()
+    self:stopLinkLogin()
+end
+
+function Skoob:onCloseWidget()
+    self:cancelAllTasks()
+    self:stopLinkLogin()
 end
 
 function Skoob:leaveQuietly()
@@ -707,6 +789,9 @@ function Skoob:onEndOfBook()
     if link == nil then
         return
     end
+    if link.status == "read" or link.status == "abandoned" then
+        return
+    end
     if self.opened_as_finished and link.status ~= "rereading" then
         return
     end
@@ -718,23 +803,24 @@ function Skoob:onEndOfBook()
         offline = offline,
     })
 
-    if self.settings:isEnabled("sync_reading_dates", true) then
-        local dates = self:localReadingDates(self.digest, {
-            is_finished = true,
-            finished_before_session = false,
-        })
-        self.sync:syncReadingDates(self.digest, {
-            started_at = dates.started_at,
-            finished_at = dates.finished_at or self.sync:today(),
-        }, {
-            mode = was_rereading and "reread" or "sync",
-            overwrite_existing = true,
-            offline = offline,
-        })
-    end
-
-    self.opened_as_finished = true
     if res.state == "sent" or res.state == "queued" then
+        if self.settings:isEnabled("sync_reading_dates", true) then
+            local dates = self:localReadingDates(self.digest, {
+                is_finished = true,
+                finished_before_session = false,
+            })
+            self.sync:syncReadingDates(self.digest, {
+                started_at = dates.started_at,
+                finished_at = dates.finished_at or self.sync:today(),
+            }, {
+                mode = was_rereading and "reread" or "sync",
+                overwrite_existing = true,
+                offline = offline,
+            })
+        end
+
+        self.opened_as_finished = true
+        self.interval_task = self:cancelTask(self.interval_task)
         local summary = Stats.readDocSummary(self.ui and self.ui.doc_settings)
         local target = (summary.rating ~= nil) and {
             edition_id = link.edition_id,
@@ -894,14 +980,21 @@ function Skoob:performDisconnect()
             Metadata.cleanupBackup(link.metadata_backup)
         end
     end
+    self:stopLinkLogin()
     self.settings:disconnect()
+    self.auth_notified = false
+    self._quote_backfill_prompting = nil
     self.shelf_state.items = {}
     self.shelf_state.page = 1
     self.shelf_state.total_pages = 1
     self.shelf_state.search_term = nil
     self.shelf_state.loading_more = false
+    self.shelf_state.offline = false
+    self.shelf_state.error = nil
     self.search_state.items = {}
     self.search_state.query = ""
+    self.search_state.offline = false
+    self.search_state.error = nil
     self:cancelAllTasks()
     self:notify(_("Disconnected from Skoob."), 3)
     if self.active_hub then
@@ -911,8 +1004,8 @@ function Skoob:performDisconnect()
             user = {},
             avatar_path = nil,
             stats = nil,
-            shelf = { items = {}, page = 1, total_pages = 1, search_term = nil, loading_more = false },
-            search = { items = {}, query = "" },
+            shelf = { items = {}, page = 1, total_pages = 1, search_term = nil, loading_more = false, offline = false, error = nil },
+            search = { items = {}, query = "", offline = false, error = nil },
             page_stack = {},
             outbox = {},
             pending_count = 0,
@@ -920,11 +1013,22 @@ function Skoob:performDisconnect()
     end
 end
 
-function Skoob:unlinkCurrentBook()
+function Skoob:unlinkCurrentBook(confirmed)
     if self.digest == nil then
         return
     end
     local link = self.settings:getLink(self.digest)
+    if type(link) == "table" and link.metadata_backup and confirmed ~= true then
+        UIManager:show(ConfirmBox:new({
+            text = _("Unlink this book? Stored original metadata backup will be removed."),
+            ok_text = _("Unlink"),
+            cancel_text = _("Cancel"),
+            ok_callback = function()
+                self:unlinkCurrentBook(true)
+            end,
+        }))
+        return
+    end
     local unlinked_edition = link and tonumber(link.edition_id) or nil
     if type(link) == "table" and link.metadata_backup then
         Metadata.cleanupBackup(link.metadata_backup)
@@ -968,7 +1072,10 @@ function Skoob:buildSettingsRows(on_change)
             label = _("Auto-sync"),
             value_bool = auto_sync,
             on_tap = function()
-                self.settings:toggle("auto_sync", true)
+                local next_val = self.settings:toggle("auto_sync", true)
+                if not next_val then
+                    self.push_task = self:cancelTask(self.push_task)
+                end
                 self:scheduleIntervalSync()
                 if on_change then on_change() end
             end,
@@ -1337,10 +1444,23 @@ function Skoob:openHub(opts)
             if next_page > (tonumber(self.shelf_state.total_pages) or 1) then
                 return
             end
+            local req_filter = self.shelf_state.filter
+            local req_search = self.shelf_state.search_term
             self.shelf_state.loading_more = true
-            UIManager:scheduleIn(0.01, function()
-                self:loadBookshelfPage(self.shelf_state.filter, next_page, self.shelf_state.search_term, true)
-            end)
+            self.load_more_task = self:cancelTask(self.load_more_task)
+            self.load_more_task = function()
+                self.load_more_task = nil
+                if not self.settings:isConnected() then
+                    self.shelf_state.loading_more = false
+                    return
+                end
+                if self.shelf_state.filter ~= req_filter or self.shelf_state.search_term ~= req_search then
+                    self.shelf_state.loading_more = false
+                    return
+                end
+                self:loadBookshelfPage(req_filter, next_page, req_search, true)
+            end
+            UIManager:scheduleIn(0.01, self.load_more_task)
         end,
         on_shelf_book_tap = function(book)
             self:showBookDetail(book)
@@ -1357,6 +1477,7 @@ function Skoob:openHub(opts)
         on_search_link = function(book)
             self:linkBook(book, {
                 skip_metadata_prompt = true,
+                skip_finished_prompt = true,
                 on_linked = function()
                     local ob = self.settings:outbox()
                     hub:update({ outbox = ob, pending_count = #ob })
@@ -1412,6 +1533,12 @@ function Skoob:openHub(opts)
 end
 
 function Skoob:loadBookshelfPage(filter, page, search_term, append)
+    if not self.settings:isConnected() then
+        return false
+    end
+    if not append then
+        self.load_more_task = self:cancelTask(self.load_more_task)
+    end
     local shelf_filter = filter or "reading"
     local shelf_page = page or 1
     self.shelf_state.filter = shelf_filter
@@ -1726,7 +1853,9 @@ function Skoob:showPanel(force_stats)
         on_login = function() self:showLoginDialog() end,
         on_sync = function()
             local res = self:syncCurrentBook({ force = true, defer_notify = true })
-            self:showPanel(false)
+            if not (res and (res.state == "regressed" or res.state == "prompted_finished")) then
+                self:showPanel(false)
+            end
             if res and res._notify_text then
                 self:notify(res._notify_text, res._notify_timeout)
             end
@@ -1766,8 +1895,13 @@ function Skoob:showProfile(force, return_fn)
     if hub == nil then
         hub = self:openHub({ tab = "profile", on_close = return_fn })
     else
-        hub.page_stack = {}
-        hub.active_tab = "profile"
+        if type(hub.switchTab) == "function" then
+            hub:switchTab("profile")
+        else
+            hub.page_stack = {}
+            hub.return_to_reader = false
+            hub.active_tab = "profile"
+        end
     end
     self:refreshHubProfile(force)
 end
@@ -1843,7 +1977,7 @@ function Skoob:syncCurrentBook(opts)
                         finished_at = dates.finished_at,
                     }, {
                         mode = "sync",
-                        overwrite_existing = true,
+                        overwrite_existing = false,
                         offline = not online,
                         timeout = timeout,
                     })
@@ -1895,7 +2029,8 @@ function Skoob:syncCurrentBook(opts)
         end
     end
 
-    if not opts.leaving and self.settings:isEnabled("auto_sync_quotes", false) then
+    if not opts.leaving and self.settings:isEnabled("auto_sync_quotes", false)
+        and (res.state == "sent" or res.state == "unchanged" or res.state == "queued") then
         self:autoSyncQuotesIfEnabled(self.digest, { silent = opts.silent, online = online })
     end
 
@@ -2067,10 +2202,28 @@ end
 
 function Skoob:finishLogin(data, email_fallback)
     self.auth_notified = false
-    local me = self.api:getMe()
+    self._quote_backfill_prompting = nil
+    self.shelf_state.items = {}
+    self.shelf_state.page = 1
+    self.shelf_state.total_pages = 1
+    self.shelf_state.search_term = nil
+    self.shelf_state.loading_more = false
+    self.shelf_state.offline = false
+    self.shelf_state.error = nil
+    self.search_state.items = {}
+    self.search_state.query = ""
+    self.search_state.offline = false
+    self.search_state.error = nil
+    if self.covers and type(self.covers.clearFailed) == "function" then
+        self.covers:clearFailed()
+    end
+
+    local me = Dialogs.withLoading(_("Loading profile…"), function()
+        return self.api:getMe()
+    end)
     if type(me) == "table" then
         self.settings:setUser({
-            id = me.id and tostring(me.id) or (data.id and tostring(data.id) or nil),
+            id = me.id and tostring(me.id) or (data and data.id and tostring(data.id) or nil),
             name = me.name,
             username = me.username,
             photo_filename = me.photo_filename,
@@ -2078,7 +2231,12 @@ function Skoob:finishLogin(data, email_fallback)
         })
     end
 
-    self:refreshStats(true)
+    Dialogs.withLoading(_("Loading profile…"), function()
+        return self:refreshStats(true)
+    end)
+    if self:isReaderOpen() and self:currentLink() ~= nil then
+        self:scheduleIntervalSync()
+    end
     local user = self.settings:user()
     local label = (user and (user.name or user.username)) or email_fallback or _("Connected")
     self:notify(T(_("Connected to Skoob as %1."), label), 3)
@@ -2178,15 +2336,19 @@ function Skoob:showLinkReceiver(email)
         width = qr_size,
         height = qr_size,
     })
+    self.link_login_widget = qr_widget
     local orig_close = qr_widget.onCloseWidget
     qr_widget.onCloseWidget = function(widget, ...)
         if orig_close then
             orig_close(widget, ...)
         end
+        if self.link_login_widget == widget then
+            self.link_login_widget = nil
+        end
         if self.link_login == receiver then
             self:stopLinkLogin()
         end
-        if not handled then
+        if not handled and not widget._skoob_handled then
             handled = true
             UIManager:nextTick(function()
                 self:showManualLinkDialog(email)
@@ -2312,8 +2474,11 @@ end
 function Skoob:performBookSearch(query)
     if not self.active_hub then
         self:openHub({ tab = "search" })
+    elseif type(self.active_hub.switchTab) == "function" then
+        self.active_hub:switchTab("search")
     else
         self.active_hub.page_stack = {}
+        self.active_hub.return_to_reader = false
         self.active_hub.active_tab = "search"
     end
 
@@ -2367,6 +2532,9 @@ function Skoob:applyBookMetadata(book, details, options, opts)
     local doc_path = opts.doc_path or (target_digest == self.digest and self:documentPath() or nil) or (link and link.doc_path)
     if target_digest == nil or doc_path == nil or doc_path == "" or link == nil then
         return { ok = false, reason = "unlinked" }
+    end
+    if not self:fileExists(doc_path) then
+        return { ok = false, reason = "missing_file" }
     end
 
     local edition_id = tonumber((details and details.edition_id) or (book and book.edition_id) or link.edition_id)
@@ -2564,11 +2732,30 @@ function Skoob:linkBook(book, link_opts)
         last_koreader_rating = doc_summary.rating,
         synced_at = nil,
     }
+    local same_edition = type(prev_link) == "table" and tonumber(prev_link.edition_id) == tonumber(book.edition_id)
     if type(prev_link) == "table" then
         link.metadata_applied = prev_link.metadata_applied
         link.metadata_cover_applied = prev_link.metadata_cover_applied
         link.metadata_backup = prev_link.metadata_backup
         link.metadata_edition_id = prev_link.metadata_edition_id
+        if same_edition then
+            for _i, keep_key in ipairs({
+                "quote_map",
+                "quotes_backfill_asked",
+                "last_progress_type",
+                "last_progress_value",
+                "remote_progress_pct",
+                "history_entry",
+                "reading_dates",
+                "started_at",
+                "finished_at",
+                "started_at_synced",
+                "reread_since",
+                "synced_finished",
+            }) do
+                link[keep_key] = prev_link[keep_key]
+            end
+        end
     end
     self.settings:setLink(self.digest, link)
     self.opened_as_finished = Stats.isBookFinished(doc_summary, cur_pct)
@@ -2576,7 +2763,13 @@ function Skoob:linkBook(book, link_opts)
 
     local fetched_options = link_opts.options
     if self:isOnline() then
-        local options = fetched_options or self.api:getBookOptions(link.edition_id)
+        local function fetchLinkInfo()
+            local options = fetched_options or self.api:getBookOptions(link.edition_id)
+            local hist = type(self.api.getBookHistory) == "function" and self.api:getBookHistory(link.edition_id, 1, 1) or nil
+            local d_resp = type(self.api.getReadingDates) == "function" and self.api:getReadingDates(link.edition_id) or nil
+            return options, hist, d_resp
+        end
+        local options, hist, d_resp = Dialogs.withLoading(_("Linking book…"), fetchLinkInfo)
         if type(options) == "table" then
             fetched_options = options
             if tonumber(options.pages) and tonumber(options.pages) > 0 then
@@ -2593,35 +2786,29 @@ function Skoob:linkBook(book, link_opts)
                 link.cover_filename = options.cover_filename
             end
         end
-        if type(self.api.getBookHistory) == "function" then
-            local hist = self.api:getBookHistory(link.edition_id, 1, 1)
-            if type(hist) == "table" and type(hist.items) == "table" and hist.items[1] ~= nil then
-                local remote_pct = Sync.extractRemotePercent(hist.items[1], link.pages)
-                if remote_pct ~= nil then
-                    link.remote_progress_pct = remote_pct
-                end
+        if type(hist) == "table" and type(hist.items) == "table" and hist.items[1] ~= nil then
+            local remote_pct = Sync.extractRemotePercent(hist.items[1], link.pages)
+            if remote_pct ~= nil then
+                link.remote_progress_pct = remote_pct
             end
         end
-        if type(self.api.getReadingDates) == "function" then
-            local d_resp = self.api:getReadingDates(link.edition_id)
-            local raw_items = (type(d_resp) == "table" and (d_resp.items or d_resp.dates)) or nil
-            if type(raw_items) == "table" then
-                local normalized = {}
-                for _i, item in ipairs(raw_items) do
-                    if type(item) == "table" then
-                        normalized[#normalized + 1] = {
-                            id = (item.id ~= nil and item.id ~= "") and tostring(item.id) or nil,
-                            started_at = Stats.parseDate(item.started_at),
-                            finished_at = Stats.parseDate(item.finished_at),
-                        }
-                    end
+        local raw_items = (type(d_resp) == "table" and (d_resp.items or d_resp.dates or (d_resp[1] ~= nil and d_resp))) or nil
+        if type(raw_items) == "table" then
+            local normalized = {}
+            for _i, item in ipairs(raw_items) do
+                if type(item) == "table" then
+                    normalized[#normalized + 1] = {
+                        id = (item.id ~= nil and item.id ~= "") and tostring(item.id) or nil,
+                        started_at = Stats.parseDate(item.started_at),
+                        finished_at = Stats.parseDate(item.finished_at),
+                    }
                 end
-                link.reading_dates = normalized
-                local latest = normalized[#normalized]
-                if latest then
-                    link.started_at = latest.started_at
-                    link.finished_at = latest.finished_at
-                end
+            end
+            link.reading_dates = normalized
+            local latest = normalized[#normalized]
+            if latest then
+                link.started_at = latest.started_at
+                link.finished_at = latest.finished_at
             end
         end
         self.settings:setLink(self.digest, link)
@@ -2740,8 +2927,11 @@ function Skoob:showBookshelf(filter, page, search_term, return_fn)
     local shelf_page = page or 1
     if self.active_hub == nil then
         self:openHub({ tab = "shelf", on_close = return_fn, enqueue_covers = false })
+    elseif type(self.active_hub.switchTab) == "function" then
+        self.active_hub:switchTab("shelf")
     else
         self.active_hub.page_stack = {}
+        self.active_hub.return_to_reader = false
         self.active_hub.active_tab = "shelf"
     end
     self:loadBookshelfPage(shelf_filter, shelf_page, search_term, false)
@@ -2783,7 +2973,7 @@ function Skoob:showBookDetail(book, opts)
                 self.covers:download(edition_id, cover_url)
             end
             local parsed_dates = {}
-            local raw_items = (type(rd) == "table" and (rd.items or rd.dates)) or nil
+            local raw_items = (type(rd) == "table" and (rd.items or rd.dates or (rd[1] ~= nil and rd))) or nil
             if type(raw_items) == "table" then
                 for _i, entry in ipairs(raw_items) do
                     if type(entry) == "table" then
@@ -2794,6 +2984,8 @@ function Skoob:showBookDetail(book, opts)
                         }
                     end
                 end
+            elseif matched_link and type(matched_link.reading_dates) == "table" then
+                parsed_dates = matched_link.reading_dates
             end
             return d, o, (type(h) == "table" and h.items or {}), parsed_dates
         end)
@@ -2904,9 +3096,13 @@ function Skoob:showBookDetail(book, opts)
             end,
             on_detail_comment = function()
                 local origin_hub = self.active_hub
+                local reload_opts = type(opts) == "table" and shallowCopy(opts) or nil
+                if reload_opts then
+                    reload_opts.trigger_metadata_sync = nil
+                end
                 self:showCommentUpdateDialog(function()
                     if self.active_hub == origin_hub then
-                        self:showBookDetail(book, opts)
+                        self:showBookDetail(book, reload_opts)
                     end
                 end)
             end,
@@ -2980,6 +3176,14 @@ function Skoob:showBookDetail(book, opts)
                                 detail_data.progress_pct = cur_pct
                                 detail_data.progress_text = self:progressSummary(linked, cur_pct)
                             end
+                        end
+                        if meta_digest ~= nil then
+                            local hl_list = Quotes.extractLocalHighlights({
+                                ui = self.ui,
+                                doc_settings = self.ui and self.ui.doc_settings or nil,
+                                default_color = self.settings:defaultQuoteColor(),
+                            })
+                            detail_data.local_highlights_count = #hl_list
                         end
                         if self.active_hub then
                             local ob = self.settings:outbox()
@@ -3169,11 +3373,15 @@ function Skoob:promptFinishedBookSync(link, after_fn)
                     local res = self.sync:syncFinishedBook(self.digest, {
                         started_at = local_dates.started_at,
                         finished_at = local_dates.finished_at,
+                        mode = (link.status == "rereading") and "reread" or "sync",
                         sync_dates = sync_dates,
                         rating = use_koreader_rating,
                         offline = not self:isOnline(),
                     })
-                    self.opened_as_finished = true
+                    if res.state == "sent" or res.state == "queued" or res.state == "unchanged" then
+                        self.opened_as_finished = true
+                        self.interval_task = self:cancelTask(self.interval_task)
+                    end
                     if self.active_hub then
                         local top = self.active_hub:currentPage()
                         if top and top.name == "book_detail" and type(top.data) == "table" and top.data.book
@@ -3253,8 +3461,10 @@ function Skoob:showReadingDatesDialog(target, after_fn)
     local entries = target.reading_dates
     if entries == nil then
         if self:isOnline() and type(self.api.getReadingDates) == "function" then
-            local rd = self.api:getReadingDates(edition_id)
-            local raw_items = (type(rd) == "table" and (rd.items or rd.dates)) or nil
+            local rd = Dialogs.withLoading(_("Loading reading dates…"), function()
+                return self.api:getReadingDates(edition_id)
+            end)
+            local raw_items = (type(rd) == "table" and (rd.items or rd.dates or (rd[1] ~= nil and rd))) or nil
             if type(raw_items) == "table" then
                 entries = {}
                 for _i, item in ipairs(raw_items) do
@@ -3266,6 +3476,8 @@ function Skoob:showReadingDatesDialog(target, after_fn)
                         }
                     end
                 end
+            elseif link and type(link.reading_dates) == "table" then
+                entries = link.reading_dates
             end
         elseif link and type(link.reading_dates) == "table" then
             entries = link.reading_dates
@@ -3335,17 +3547,24 @@ function Skoob:showReadingDatesDialog(target, after_fn)
                             local r_res = self.sync:syncFinishedBook(target_digest, {
                                 started_at = parsed_s,
                                 finished_at = parsed_f,
+                                mode = (link and link.status == "rereading") and "reread" or "sync",
                                 sync_dates = true,
                                 rating = self.settings:isEnabled("sync_koreader_status", true) and doc_summary.rating or nil,
                                 offline = offline,
                                 force_status = true,
                             })
                             if r_res.state == "sent" or r_res.state == "unchanged" then
-                                self.opened_as_finished = true
+                                if target_digest == self.digest then
+                                    self.opened_as_finished = true
+                                    self.interval_task = self:cancelTask(self.interval_task)
+                                end
                                 saved_res = { ok = true, entries = r_res.dates_res and r_res.dates_res.entries or nil, state = r_res.state }
                                 notify_text = _("Reading dates saved.")
                             elseif r_res.state == "queued" then
-                                self.opened_as_finished = true
+                                if target_digest == self.digest then
+                                    self.opened_as_finished = true
+                                    self.interval_task = self:cancelTask(self.interval_task)
+                                end
                                 saved_res = { ok = true, state = "queued" }
                                 notify_text = _("Reading dates saved offline.")
                             else
@@ -3423,7 +3642,7 @@ function Skoob:showReadingDatesDialog(target, after_fn)
 
         if target_digest ~= nil then
             local local_dates = self:localReadingDates(target_digest, {
-                is_finished = target.sync_as_read == true or (link and link.status == "read") or self.opened_as_finished == true,
+                is_finished = target.sync_as_read == true or (link and link.status == "read") or (target_digest == self.digest and self.opened_as_finished == true),
                 finished_before_session = true,
             })
             if local_dates.started_at ~= nil or local_dates.finished_at ~= nil then
@@ -3555,6 +3774,9 @@ function Skoob:autoSyncQuotesIfEnabled(digest, opts)
     end
 
     if link.quotes_backfill_asked ~= true then
+        if opts.silent then
+            return { state = "awaiting_confirmation", count = #pending }
+        end
         if self._quote_backfill_prompting then
             return { state = "prompting" }
         end
@@ -3563,32 +3785,50 @@ function Skoob:autoSyncQuotesIfEnabled(digest, opts)
             text = T(_("Send %1 existing highlight(s) to Skoob as quotes now?"), tostring(#pending)),
             ok_text = _("Send all"),
             cancel_text = _("Only new ones"),
+            dismissable = false,
             ok_callback = function()
                 self._quote_backfill_prompting = nil
-                local cur = self.settings:getLink(digest) or link
+                local cur = self.settings:getLink(digest)
+                if cur == nil or not self.settings:isConnected() then
+                    return
+                end
                 cur.quotes_backfill_asked = true
                 self.settings:setLink(digest, cur)
-                local sent_n, queued_n = 0, 0
-                for _i, h in ipairs(pending) do
-                    local res = self:sendHighlightAsQuote(digest, cur.edition_id, h, {
-                        book_title = cur.title,
-                        offline = not self:isOnline(),
-                    })
-                    if res.state == "sent" then
-                        sent_n = sent_n + 1
-                    elseif res.state == "queued" then
-                        queued_n = queued_n + 1
+                local sent_n, queued_n, fail_n, auth_err = 0, 0, 0, false
+                Dialogs.withLoading(_("Sending quotes…"), function()
+                    for _i, h in ipairs(pending) do
+                        local res = self:sendHighlightAsQuote(digest, cur.edition_id, h, {
+                            book_title = cur.title,
+                            offline = not self:isOnline(),
+                        })
+                        if res.state == "sent" then
+                            sent_n = sent_n + 1
+                        elseif res.state == "queued" then
+                            queued_n = queued_n + 1
+                        elseif res.state == "auth_failed" then
+                            auth_err = true
+                            break
+                        else
+                            fail_n = fail_n + 1
+                        end
                     end
-                end
-                if sent_n > 0 then
+                end)
+                if auth_err then
+                    self:notify(_("Authentication failed. Please sign in to Skoob again."), 4)
+                elseif sent_n > 0 then
                     self:notify(T(_("%1 quote(s) sent to Skoob."), tostring(sent_n)), 3)
                 elseif queued_n > 0 then
                     self:notify(T(_("%1 quote(s) saved to offline queue."), tostring(queued_n)), 3)
+                elseif fail_n > 0 then
+                    self:notify(_("Could not send quotes to Skoob."), 4)
                 end
             end,
             cancel_callback = function()
                 self._quote_backfill_prompting = nil
-                local cur = self.settings:getLink(digest) or link
+                local cur = self.settings:getLink(digest)
+                if cur == nil or not self.settings:isConnected() then
+                    return
+                end
                 cur.quotes_backfill_asked = true
                 cur.quote_map = type(cur.quote_map) == "table" and cur.quote_map or {}
                 local ts = os.time()
@@ -3739,6 +3979,9 @@ function Skoob:showQuoteEditorDialog(target, after_fn)
                             elseif res.state == "queued" then
                                 self:notify(_("Quote deletion saved to offline queue."), 3)
                                 if after_fn then after_fn({ ok = true, deleted = true, state = "queued" }) end
+                            elseif res.state == "auth_failed" then
+                                self:notify(_("Authentication failed. Please sign in to Skoob again."), 4)
+                                if after_fn then after_fn({ ok = false, state = "auth_failed" }) end
                             else
                                 self:notify(_("Could not delete quote."), 4)
                                 if after_fn then after_fn({ ok = false }) end
@@ -3809,11 +4052,13 @@ function Skoob:showQuotesPage(target)
         end
 
         local own_remote = {}
+        local fetch_failed = false
         if self:isOnline() then
             page_data.offline = false
             local function fetch()
                 local resp = self.api:getBookQuotes(edition_id, 1, 50)
                 if resp == nil then
+                    fetch_failed = true
                     return {}
                 end
                 local all_items = Quotes.extractRemoteQuotes(resp)
@@ -3823,6 +4068,9 @@ function Skoob:showQuotesPage(target)
                 own_remote = Dialogs.withLoading(_("Loading quotes…"), fetch) or {}
             else
                 own_remote = fetch()
+            end
+            if fetch_failed then
+                self:notify(_("Could not load quotes from Skoob."), 3)
             end
         else
             page_data.offline = true
@@ -3860,7 +4108,7 @@ function Skoob:showQuotesPage(target)
     page_data.on_send_all = function()
         local pending = {}
         for _i, item in ipairs(page_data.local_items or {}) do
-            if not item.synced then
+            if not item.synced and not item.skipped and not item.pending_delete then
                 pending[#pending + 1] = item
             end
         end
@@ -3872,23 +4120,34 @@ function Skoob:showQuotesPage(target)
             ok_text = _("Send all"),
             cancel_text = _("Cancel"),
             ok_callback = function()
-                local sent_n, queued_n = 0, 0
+                local sent_n, queued_n, fail_n, auth_err = 0, 0, 0, false
                 local online = self:isOnline()
-                for _i, item in ipairs(pending) do
-                    local res = self:sendHighlightAsQuote(digest, edition_id, item, {
-                        book_title = book_title,
-                        offline = not online,
-                    })
-                    if res.state == "sent" then
-                        sent_n = sent_n + 1
-                    elseif res.state == "queued" then
-                        queued_n = queued_n + 1
+                Dialogs.withLoading(_("Sending quotes…"), function()
+                    for _i, item in ipairs(pending) do
+                        local res = self:sendHighlightAsQuote(digest, edition_id, item, {
+                            book_title = book_title,
+                            offline = not online,
+                        })
+                        if res.state == "sent" then
+                            sent_n = sent_n + 1
+                        elseif res.state == "queued" then
+                            queued_n = queued_n + 1
+                        elseif res.state == "auth_failed" then
+                            auth_err = true
+                            break
+                        else
+                            fail_n = fail_n + 1
+                        end
                     end
-                end
-                if sent_n > 0 then
+                end)
+                if auth_err then
+                    self:notify(_("Authentication failed. Please sign in to Skoob again."), 4)
+                elseif sent_n > 0 then
                     self:notify(T(_("%1 quote(s) sent to Skoob."), tostring(sent_n)), 3)
                 elseif queued_n > 0 then
                     self:notify(T(_("%1 quote(s) saved to offline queue."), tostring(queued_n)), 3)
+                elseif fail_n > 0 then
+                    self:notify(_("Could not send quotes to Skoob."), 4)
                 end
                 afterChange()
             end,
@@ -3952,6 +4211,8 @@ function Skoob:showQuotesPage(target)
                                     self:notify(_("Quote deleted from Skoob."), 3)
                                 elseif res.state == "queued" then
                                     self:notify(_("Quote deletion saved to offline queue."), 3)
+                                elseif res.state == "auth_failed" then
+                                    self:notify(_("Authentication failed. Please sign in to Skoob again."), 4)
                                 else
                                     self:notify(_("Could not delete quote."), 4)
                                 end
@@ -3984,6 +4245,15 @@ function Skoob:showStatusDialog(target, after_fn)
     local edition_id = target and target.edition_id or (link and link.edition_id)
     local title = target and target.title or (link and link.title) or ""
     local current_status = target and target.status or (link and link.status)
+    local target_digest = (is_linked and self.digest) or nil
+    if target_digest == nil and edition_id ~= nil then
+        local found_dg, found_link = self:findLinkByEdition(edition_id)
+        if found_dg ~= nil then
+            target_digest = found_dg
+            link = found_link
+            is_linked = true
+        end
+    end
 
     if not self.settings:isConnected() or edition_id == nil then
         self:notify(_("Link this book to a Skoob edition first."), 3)
@@ -3994,12 +4264,12 @@ function Skoob:showStatusDialog(target, after_fn)
     local picker = Dialogs.StatusPicker:new({
         book_title = title,
         current_status = current_status,
-        statuses = STATUSES,
+        statuses = localizedStatuses(),
         on_select = function(item)
             local saved = false
             local notify_text = nil
-            if is_linked and self.digest ~= nil then
-                local res = self.sync:setStatus(self.digest, item.key, {
+            if is_linked and target_digest ~= nil then
+                local res = self.sync:setStatus(target_digest, item.key, {
                     offline = not self:isOnline(),
                 })
                 if res.state == "sent" then
@@ -4011,7 +4281,7 @@ function Skoob:showStatusDialog(target, after_fn)
                 else
                     notify_text = _("Could not update status.")
                 end
-                if saved then
+                if saved and target_digest == self.digest then
                     if item.key == "rereading" then
                         self:scheduleIntervalSync()
                     elseif item.key == "read" or item.key == "abandoned" then
@@ -4045,6 +4315,15 @@ function Skoob:showRatingDialog(custom_title, target, after_fn)
     local edition_id = target and target.edition_id or (link and link.edition_id)
     local title = target and target.title or (link and link.title) or ""
     local current_rating = target and target.rating or (link and link.rating) or 0
+    local target_digest = (is_linked and self.digest) or nil
+    if target_digest == nil and edition_id ~= nil then
+        local found_dg, found_link = self:findLinkByEdition(edition_id)
+        if found_dg ~= nil then
+            target_digest = found_dg
+            link = found_link
+            is_linked = true
+        end
+    end
 
     if not self.settings:isConnected() or edition_id == nil then
         self:notify(_("Link this book to a Skoob edition first."), 3)
@@ -4059,8 +4338,8 @@ function Skoob:showRatingDialog(custom_title, target, after_fn)
         on_select = function(stars)
             local saved = false
             local notify_text = nil
-            if is_linked and self.digest ~= nil then
-                local res = self.sync:setRating(self.digest, stars, {
+            if is_linked and target_digest ~= nil then
+                local res = self.sync:setRating(target_digest, stars, {
                     offline = not self:isOnline(),
                 })
                 if res.state == "sent" then
@@ -4402,7 +4681,10 @@ function Skoob:settingsMenuItem()
                     return self.settings:isEnabled("auto_sync", true)
                 end,
                 callback = function()
-                    self.settings:toggle("auto_sync", true)
+                    local next_val = self.settings:toggle("auto_sync", true)
+                    if not next_val then
+                        self.push_task = self:cancelTask(self.push_task)
+                    end
                     self:scheduleIntervalSync()
                 end,
             },
@@ -4457,7 +4739,7 @@ function Skoob:settingsMenuItem()
                     local items = {}
                     for _i, c in ipairs(Quotes.COLORS) do
                         items[#items + 1] = {
-                            text = c.label,
+                            text = Quotes.colorLabel(c.hex),
                             checked_func = function()
                                 return self.settings:defaultQuoteColor() == c.hex:upper()
                             end,

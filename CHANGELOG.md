@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.0.0 — 2026-12-25
+
+Full audit, live API verification against Skoob production endpoints, and end-to-end hardening across all 20 Lua modules:
+
+- **Real Skoob API schema compatibility (`skoob_quotes.lua`, `skoob_metadata.lua`, `skoob_zlibrary.lua`, `skoob_hub_pages.lua`):**
+  - Fixed own-quote filtering in `Quotes` to support real `user.is_my_profile` booleans (production quotes do not include `user.id` or `user.username`), read body text from `item.text`, accept `feed_id`, ignore non-table entries, sort sparse highlight arrays cleanly, and deduplicate after page sorting.
+  - Updated `Metadata.extractStringOrList` and `ZLib.firstNonEmpty` to unpack `{ items = [...] }` wrappers (such as `details.authors` and `details.genres`).
+  - Added `about.items` lookup by `type` (`year`, `reading_time`) reading `item.label` when `item.value` is absent, and aligned `BookDetails` recent history with `time_since_posted` plus compact cards when an entry has no comment.
+- **Sync, auth & offline queue hardening (`skoob_api.lua`, `skoob_jwt.lua`, `skoob_sync.lua`, `skoob_settings.lua`, `skoob_stats.lua`, `skoob_link_login.lua`):**
+  - Guarded `Api:rawRequest` against captive-portal HTML responses, empty base URLs, and 120s backoff on `LEAVING_TIMEOUT`; hardened `refreshToken` error/403 normalization, `pcall` lock release, and JWT validation (`Jwt._base64UrlDecode` rejects malformed padding).
+  - Account switches in `Settings:setTokens` now clear stale links, outbox items, and stats cache; unlinking prunes queued ops for that digest; invalid numeric settings fall back to defaults; backward clock jumps clear unreachable backoff.
+  - Hardened `Sync` queue handling: HTTP 404 never downgrades `rereading` to `reading`; queuing `status = rereading` drops stale `reading_dates`; `mergeReadingDates` prevents inverted ranges; `sendReadingDates` handles raw array responses; unsupported `reading_dates` ops drop instead of stalling the queue; offline remote quote deletes keep a `pending_delete` guard; dropped `quote_create` ops clean up `quote_map`; `flushOutbox` preserves ops appended mid-flush.
+  - Tightened `Stats.parseDate` validation (rejects invalid seconds, offsets, and unknown timezone suffixes).
+  - Hardened `LinkLogin` HTTP receiver with header count limit, chunked rejection, partial body fallback, `pcall` client handling, and `iptables` `conntrack` → `state` fallback with matching cleanup rules.
+- **Metadata, covers, Z-Library & i18n (`skoob_metadata.lua`, `skoob_covers.lua`, `skoob_zlibrary.lua`, `skoob_i18n.lua`, `skoob_hub.lua`, `skoob_quotes.lua`, `main.lua`, `l10n/pt_BR.lua`):**
+  - `Metadata` joins genres with newlines in `keywords` for KOReader, preserves non-managed `custom_props` / `doc_props`, hashes long sanitized IDs, improves `stripHtml` (`</p>`, `&lt;`, `&gt;`, `&amp;` order), hardens atomic writes, and broadcasts `BookMetadataChanged` alongside `InvalidateMetadataCache`.
+  - `Covers` validates URLs via `url.parse`, checks image magic bytes, `content-type`, and `content-length`, supports `force_retry` on `downloadAvatar`, and uses `socketutil.file_sink`.
+  - `ZLib` tries remaining queries on transient search errors, notifies before re-login on `Access denied`, and wraps UI calls (`downloadBook`, `displaySearchResults`) in `pcall`.
+  - Switched `TABS`, `FILTER_LABELS`, `STATUSES`, and quote `COLORS` to lazy translation keys (`_()` evaluated at render time) so switching languages takes effect immediately, and added PT-BR strings for unlink/loading/quote error states.
+- **E-ink UI, canvas & Hub polish (`skoob_theme.lua`, `skoob_canvas.lua`, `skoob_dialogs.lua`, `skoob_hub.lua`, `skoob_hub_pages.lua`, `skoob_popup.lua`):**
+  - Removed monochrome software night-mode double inversion in `Theme.palette()` so KOReader handles HW/SW framebuffer inversion cleanly; added `star_text`/`star_fg` contrast tokens.
+  - Added UTF-8 helpers (`utf8Sub`, `utf8First`, `utf8Len`), ellipsizing when extra paragraphs overflow `wrapLines`, proper border width argument in `Canvas.box`, disposable inverted icon cleanup, `freeWidget` after `Canvas.cover`, and color night-mode icon inversion.
+  - Updated `Dialogs.withLoading` to forward arbitrary return counts cleanly and clipped sheet option rows to sheet bounds.
+  - Added `SkoobHub:switchTab`, isolated tab/detail callbacks, widened scrollbar padding and rating distribution labels dynamically in `BookDetails`, improved `Search`/`Quotes` layout spacing, and reset `max_scroll` on empty/disconnected screens.
+- **Tests (`tests/test_skoob.lua`):** added 13 regression groups covering all audit fixes and real production API schemas (plus e-ink night-mode non-double-inversion checks).
+
 ## 2.9.0 — 2026-12-25
 
 - **Quotes / Citações sync (`skoob_quotes.lua`, `skoob_api.lua`, `skoob_sync.lua`, `skoob_settings.lua`, `skoob_hub.lua`, `skoob_hub_pages.lua`, `main.lua`):**
