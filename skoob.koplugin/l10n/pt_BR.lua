@@ -325,4 +325,15 @@ return {
     ["Previous custom metadata restored."] = "Metadados customizados anteriores restaurados.",
     ["Could not restore metadata (%1)."] = "Não foi possível restaurar os metadados (%1).",
     ["Moved to Reading."] = "Movido para Lendo.",
+
+    -- Open linked book directly
+    ["Read book"] = "Abrir livro",
+    ["File not found on device. Clear saved path?"] =
+        "Arquivo não encontrado no dispositivo. Limpar o caminho salvo?",
+    ["Clear path"] = "Limpar caminho",
+    ["Saved path cleared."] = "Caminho salvo removido.",
+    ["Could not open book (%1)."] = "Não foi possível abrir o livro (%1).",
+    ["The open book is already linked to \"%1\". Replace link with \"%2\"?"] =
+        "O livro aberto já está vinculado a \"%1\". Trocar o vínculo para \"%2\"?",
+    ["Replace link"] = "Trocar vínculo",
 }

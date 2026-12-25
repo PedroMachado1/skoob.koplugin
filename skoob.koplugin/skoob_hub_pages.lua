@@ -914,7 +914,9 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     local two_rows = #act_row == 4 and inner_w < Theme.s(460)
     local act_row_h = two_rows and (Theme.s(42) * 2 + m.gap_sm) or Theme.s(42)
 
-    local primary_exists = (data.can_link and hub.on_detail_link) or (data.is_linked and hub.on_detail_sync)
+    local primary_exists = (data.is_linked and hub.on_detail_sync)
+        or (data.can_open_book and hub.on_detail_open_book)
+        or (data.can_link and hub.on_detail_link)
     local meta_row_exists = data.can_manage_metadata == true and (hub.on_detail_apply_metadata ~= nil or (data.metadata_applied and hub.on_detail_restore_metadata ~= nil))
     local rating_card_h = 0
     if community then
@@ -1061,12 +1063,28 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     if primary_exists then
         local ph = Theme.s(46)
         if cy + ph > y and cy < y + h then
-            local ptxt = data.is_linked and _("Sync now") or _("Link this edition")
-            local picon = data.is_linked and "sync" or "link"
-            Canvas.pill(bb, px, cy, inner_w, ph, ptxt, { active = true, pal = pal, icon = picon, face = Theme.face("body") })
+            local ptxt, picon
+            local pactive = true
+            if data.is_linked and hub.on_detail_sync then
+                ptxt = _("Sync now")
+                picon = "sync"
+            elseif data.can_open_book and hub.on_detail_open_book then
+                ptxt = _("Read book")
+                picon = "detail"
+            elseif data.has_other_link then
+                ptxt = _("Change linked edition")
+                picon = "link"
+                pactive = false
+            else
+                ptxt = _("Link this edition")
+                picon = "link"
+            end
+            Canvas.pill(bb, px, cy, inner_w, ph, ptxt, { active = pactive, pal = pal, icon = picon, face = Theme.face("body") })
             Canvas.hit(hub, px, cy, inner_w, ph, function()
                 if data.is_linked and hub.on_detail_sync then
                     hub.on_detail_sync(book)
+                elseif data.can_open_book and hub.on_detail_open_book then
+                    hub.on_detail_open_book(book)
                 elseif data.can_link and hub.on_detail_link then
                     hub.on_detail_link(details.edition_id and details or book)
                 end

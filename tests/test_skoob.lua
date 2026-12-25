@@ -786,7 +786,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.6.0", "_meta version")
+assert_eq(meta.version, "2.7.0", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -2820,7 +2820,7 @@ end)()
         metadata_backup = { had_custom_metadata = false },
         metadata_edition_id = 10,
     })
-    relink_stub:linkBook({ edition_id = 20, title = "New Ed" })
+    relink_stub:linkBook({ edition_id = 20, title = "New Ed" }, { confirmed_replace = true })
     local relinked = relink_stub.settings:getLink("md5_test")
     assert_eq(relinked.edition_id, 20, "relink updates edition_id")
     assert_eq(relinked.metadata_applied, true, "relink preserves metadata_applied")
@@ -3320,6 +3320,230 @@ end)()
     end
     assert_eq(found_meta_menu ~= nil, true, "settingsMenuItem includes Update book metadata submenu")
     assert_eq(#(found_meta_menu.sub_item_table or {}), 3, "Update book metadata submenu has 3 choices (Ask/Always/Never)")
+
+    -- 15. Open linked book directly from Hub (Book Details & context sheet)
+    local open_called_reader = nil
+    local open_hub_closed = false
+    local fake_hub = {
+        cancelCoverQueue = function() end,
+        currentPage = function() return nil end,
+        refresh = function() end,
+    }
+    local orig_uim_close = package.loaded["ui/uimanager"].close
+    package.loaded["ui/uimanager"].close = function(_self, w)
+        if w == fake_hub then open_hub_closed = true end
+        return orig_uim_close(_self, w)
+    end
+    local open_stub = makeMainStub("never")
+    open_stub.digest = nil
+    open_stub.active_hub = fake_hub
+    open_stub.settings:setLink("dg_open", { edition_id = 777, title = "Duna", status = "reading", doc_path = "/books/duna.epub" })
+    open_stub.fileExists = function(_self, p) return p == "/books/duna.epub" end
+    open_stub.ui = {
+        switchDocument = function(_self, p) open_called_reader = p end,
+    }
+    local open_res = open_stub:openLinkedBook(777)
+    package.loaded["ui/uimanager"].close = orig_uim_close
+    assert_eq(open_res.ok, true, "openLinkedBook succeeds when file exists")
+    assert_eq(open_hub_closed, true, "openLinkedBook closes active_hub")
+    assert_eq(open_stub.active_hub, nil, "openLinkedBook clears active_hub reference")
+    assert_eq(open_called_reader, "/books/duna.epub", "openLinkedBook uses ui:switchDocument when in reader")
+
+    -- Fallback to ReaderUI:showReader when in File Manager
+    local show_reader_path = nil
+    local orig_rui = package.preload["apps/reader/readerui"]
+    package.loaded["apps/reader/readerui"] = nil
+    package.preload["apps/reader/readerui"] = function()
+        return { showReader = function(_self, p) show_reader_path = p end }
+    end
+    local fm_stub = makeMainStub("never")
+    fm_stub.digest = nil
+    fm_stub.settings:setLink("dg_fm", { edition_id = 778, title = "1984", doc_path = "/books/1984.epub" })
+    fm_stub.fileExists = function() return true end
+    fm_stub.ui = {}
+    local fm_res = fm_stub:openLinkedBook(778)
+    package.loaded["apps/reader/readerui"] = nil
+    package.preload["apps/reader/readerui"] = orig_rui
+    assert_eq(fm_res.ok, true, "openLinkedBook succeeds via ReaderUI:showReader")
+    assert_eq(show_reader_path, "/books/1984.epub", "openLinkedBook calls ReaderUI:showReader in File Manager")
+
+    -- Missing file prompts ConfirmBox and clearing path preserves edition_id & status
+    local shown_confirm = nil
+    local orig_uim_show = package.loaded["ui/uimanager"].show
+    package.loaded["ui/uimanager"].show = function(_self, w) shown_confirm = w end
+    local miss_stub = makeMainStub("never")
+    miss_stub.digest = nil
+    miss_stub.settings:setLink("dg_miss", { edition_id = 779, title = "Sumido", status = "reading", doc_path = "/books/moved.epub" })
+    miss_stub.fileExists = function() return false end
+    local miss_res = miss_stub:openLinkedBook(779)
+    package.loaded["ui/uimanager"].show = orig_uim_show
+    assert_eq(miss_res.ok, false, "openLinkedBook returns false when file missing")
+    assert_eq(miss_res.reason, "missing_file", "openLinkedBook reports missing_file")
+    assert_eq(shown_confirm ~= nil and type(shown_confirm.ok_callback) == "function", true, "missing file shows ConfirmBox")
+    shown_confirm.ok_callback()
+    local cleared_link = miss_stub.settings:getLink("dg_miss")
+    assert_eq(cleared_link.doc_path, nil, "confirming clears saved doc_path")
+    assert_eq(cleared_link.edition_id, 779, "confirming preserves edition_id")
+    assert_eq(cleared_link.status, "reading", "confirming preserves status")
+
+    -- Book Detail renders "Abrir livro" primary pill when can_open_book=true and is_linked=false
+    local open_detail_called = 0
+    local od_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 777, title = "Duna" },
+                    details = { edition_id = 777, title = "Duna" },
+                    is_linked = false,
+                    can_link = true,
+                    can_open_book = true,
+                    history = {},
+                },
+            },
+        },
+        on_detail_open_book = function() open_detail_called = open_detail_called + 1 end,
+        on_detail_link = function() error("should prioritize open book over link") end,
+    })
+    od_hub:init()
+    local od_bb = makeFakeBB()
+    od_hub:paintTo(od_bb, 0, 0)
+    local od_texts = {}
+    for _i, op in ipairs(od_bb._ops) do
+        if op.op == "text" and op.text ~= nil then od_texts[#od_texts + 1] = tostring(op.text) end
+    end
+    assert_eq(table.concat(od_texts, "\n"):find("Abrir livro", 1, true) ~= nil, true, "detail shows Abrir livro primary pill")
+    for _i, hb in ipairs(od_hub.hitboxes or {}) do
+        if hb.id == "detail:primary" then hb.callback() end
+    end
+    assert_eq(open_detail_called, 1, "detail:primary calls on_detail_open_book when can_open_book=true")
+
+    -- Bookshelf context sheet includes "Abrir livro" when linked with doc_path and not open
+    local ctx_widget = nil
+    package.loaded["ui/uimanager"].show = function(_self, w) ctx_widget = w end
+    local ctx_stub = makeMainStub("never")
+    ctx_stub.digest = nil
+    ctx_stub.settings:setLink("dg_ctx", { edition_id = 880, title = "Hobbit", doc_path = "/books/hobbit.epub" })
+    ctx_stub:showShelfBookActions({ edition_id = 880, title = "Hobbit", status = "reading" })
+    package.loaded["ui/uimanager"].show = orig_uim_show
+    local has_open_action = false
+    for _i, act in ipairs((ctx_widget and ctx_widget.actions) or {}) do
+        if act.id == "open_book" then has_open_action = true end
+    end
+    assert_eq(has_open_action, true, "showShelfBookActions includes open_book action")
+
+    -- 16. SkoobHub allows top-edge downward swipe to trigger menu/command center instead of scrolling
+    local top_swipe_calls = 0
+    local top_hub = SkoobHub:new({
+        connected = true,
+        active_tab = "shelf",
+        scroll_state = { ["shelf:reading:grid"] = 300 },
+        max_scroll = 600,
+        scroll_page_step = 300,
+        on_top_swipe = function(ges)
+            top_swipe_calls = top_swipe_calls + 1
+            return ges.direction == "south"
+        end,
+    })
+    top_hub:init()
+    assert_eq(top_hub.stop_events_propagation, nil, "SkoobHub does not set stop_events_propagation=true")
+    local top_handled = top_hub:onSwipeHub(nil, { direction = "south", pos = { x = 300, y = 20 } })
+    assert_eq(top_handled, true, "top-edge south swipe delegates to on_top_swipe")
+    assert_eq(top_swipe_calls, 1, "on_top_swipe called for top-edge south swipe")
+    assert_eq(top_hub:getScroll("shelf:reading:grid"), 300, "top-edge south swipe does not scroll list")
+
+    -- When on_top_swipe is absent or returns false, top-edge south swipe returns false so active_widgets can handle it
+    local pass_hub = SkoobHub:new({
+        connected = true,
+        active_tab = "shelf",
+        scroll_state = { ["shelf:reading:grid"] = 300 },
+        max_scroll = 600,
+        scroll_page_step = 300,
+    })
+    pass_hub:init()
+    assert_eq(pass_hub:onSwipeHub(nil, { direction = "south", pos = { x = 300, y = 20 } }), false, "top-edge south swipe passes through when unhandled")
+    assert_eq(pass_hub:getScroll("shelf:reading:grid"), 300, "unhandled top-edge south swipe does not scroll")
+
+    -- Mid-screen south swipe still scrolls up normally and does NOT trigger on_top_swipe
+    local mid_handled = top_hub:onSwipeHub(nil, { direction = "south", pos = { x = 300, y = 400 } })
+    assert_eq(mid_handled, true, "mid-screen south swipe scrolls up")
+    assert_eq(top_swipe_calls, 1, "mid-screen south swipe does not call on_top_swipe")
+    assert_eq(top_hub:getScroll("shelf:reading:grid"), 0, "mid-screen south swipe scrolled up")
+
+    -- 17. linkBook asks for confirmation before overwriting an existing link to a different edition
+    local replace_confirm = nil
+    local on_linked_calls = 0
+    local orig_show_rep = package.loaded["ui/uimanager"].show
+    package.loaded["ui/uimanager"].show = function(_self, w) replace_confirm = w end
+    local rep_stub = makeMainStub("never")
+    rep_stub.settings:setLink("md5_test", { edition_id = 111, title = "Livro A", status = "reading" })
+    local rep_res = rep_stub:linkBook({ edition_id = 222, title = "Livro B" }, {
+        on_linked = function() on_linked_calls = on_linked_calls + 1 end,
+    })
+    package.loaded["ui/uimanager"].show = orig_show_rep
+    assert_eq(rep_res, false, "linkBook pauses when open book is already linked to another edition")
+    assert_eq(rep_stub.settings:getLink("md5_test").edition_id, 111, "existing link untouched before confirmation")
+    assert_eq(on_linked_calls, 0, "on_linked not called before confirmation")
+    assert_eq(replace_confirm ~= nil and type(replace_confirm.ok_callback) == "function", true, "ConfirmBox shown for replacing link")
+    replace_confirm.ok_callback()
+    assert_eq(rep_stub.settings:getLink("md5_test").edition_id, 222, "confirming replaces link with Book B")
+    assert_eq(on_linked_calls, 1, "on_linked called after confirmation")
+
+    -- Linking the SAME edition does not prompt ConfirmBox
+    replace_confirm = nil
+    package.loaded["ui/uimanager"].show = function(_self, w) replace_confirm = w end
+    rep_stub:linkBook({ edition_id = 222, title = "Livro B" })
+    package.loaded["ui/uimanager"].show = orig_show_rep
+    assert_eq(replace_confirm, nil, "re-linking same edition does not prompt confirmation")
+
+    -- 18. BookDetail with has_other_link=true shows outlined "Trocar edição vinculada" instead of solid "Vincular esta edição"
+    local other_bb = makeFakeBB()
+    local other_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 222, title = "Livro B" },
+                    details = { edition_id = 222, title = "Livro B" },
+                    is_linked = false,
+                    can_link = true,
+                    has_other_link = true,
+                    history = {},
+                },
+                callbacks = {
+                    on_detail_link = function() end,
+                },
+            },
+        },
+    })
+    other_hub:init()
+    other_hub:paintTo(other_bb, 0, 0)
+    local other_texts = {}
+    for _i, op in ipairs(other_bb._ops) do
+        if op.op == "text" and op.text ~= nil then other_texts[#other_texts + 1] = tostring(op.text) end
+    end
+    assert_eq(table.concat(other_texts, "\n"):find("Trocar edição vinculada", 1, true) ~= nil, true, "detail shows Trocar edição vinculada when open book has another link")
+
+    -- 19. Per-page callbacks: popping from Book B back to Book A restores Book A's callbacks
+    local cb_log = {}
+    local stack_hub = SkoobHub:new({ connected = true })
+    stack_hub:init()
+    stack_hub:pushPage("book_detail", { book = { edition_id = 111, title = "A" } }, {
+        on_detail_status = function() cb_log[#cb_log + 1] = "status:A" end,
+        on_detail_sync = function() cb_log[#cb_log + 1] = "sync:A" end,
+    })
+    stack_hub.on_detail_status()
+    stack_hub:pushPage("book_detail", { book = { edition_id = 222, title = "B" } }, {
+        on_detail_status = function() cb_log[#cb_log + 1] = "status:B" end,
+    })
+    stack_hub.on_detail_status()
+    assert_eq(stack_hub.on_detail_sync, nil, "Book B page does not inherit Book A's on_detail_sync")
+    stack_hub:popPage()
+    stack_hub.on_detail_status()
+    stack_hub.on_detail_sync()
+    assert_eq(table.concat(cb_log, ","), "status:A,status:B,status:A,sync:A", "popPage restores Book A's exact callbacks")
 end)()
 
 print("ALL SKOOB TESTS PASSED")

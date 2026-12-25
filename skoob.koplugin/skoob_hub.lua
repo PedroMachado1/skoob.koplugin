@@ -16,7 +16,6 @@ local T = I18n.T
 local SkoobHub = InputContainer:extend({
     modal = false,
     covers_fullscreen = true,
-    stop_events_propagation = true,
 })
 
 SkoobHub.SHELF_LIMIT = 18
@@ -26,6 +25,18 @@ local TABS = {
     { id = "search", icon = "search", label = _("Search") },
     { id = "profile", icon = "profile", label = _("Profile") },
     { id = "queue", icon = "queue", label = _("Queue") },
+}
+
+local DETAIL_CALLBACK_KEYS = {
+    "on_detail_status",
+    "on_detail_rate",
+    "on_detail_comment",
+    "on_detail_download",
+    "on_detail_sync",
+    "on_detail_open_book",
+    "on_detail_link",
+    "on_detail_apply_metadata",
+    "on_detail_restore_metadata",
 }
 
 local FILTER_LABELS = {
@@ -68,6 +79,16 @@ function SkoobHub:init()
             PgFwd = { { Device.input.group.PgFwd } },
             PgBack = { { Device.input.group.PgBack } },
         }
+    end
+    self:applyTopPageCallbacks()
+end
+
+function SkoobHub:applyTopPageCallbacks()
+    local top = self:currentPage()
+    if top and top.name == "book_detail" and type(top.callbacks) == "table" then
+        for _i, key in ipairs(DETAIL_CALLBACK_KEYS) do
+            self[key] = top.callbacks[key]
+        end
     end
 end
 
@@ -172,8 +193,9 @@ function SkoobHub:update(patch)
     self:refresh()
 end
 
-function SkoobHub:pushPage(name, data)
-    self.page_stack[#self.page_stack + 1] = { name = name, data = data or {} }
+function SkoobHub:pushPage(name, data, callbacks)
+    self.page_stack[#self.page_stack + 1] = { name = name, data = data or {}, callbacks = callbacks }
+    self:applyTopPageCallbacks()
     self:refresh()
 end
 
@@ -184,6 +206,7 @@ function SkoobHub:popPage()
             self:onClose()
             return true
         end
+        self:applyTopPageCallbacks()
         self:refresh()
         return true
     end
@@ -557,9 +580,17 @@ function SkoobHub:onSwipeHub(_arg, ges)
     if not ges then return false end
     local dir = ges.direction
     local sw = Device.screen:getWidth()
+    local sh = Device.screen:getHeight()
+    local top_zone = math.max(Theme.s(64), math.floor(sh * 0.125))
     if dir == "east" and #self.page_stack > 0 and ges.pos and ges.pos.x < sw * 0.33 then
         self:popPage()
         return true
+    end
+    if dir == "south" and ges.pos and ges.pos.y <= top_zone then
+        if self.on_top_swipe then
+            return self.on_top_swipe(ges) == true
+        end
+        return false
     end
     if dir == "north" then
         return self:scrollBy(self.scroll_page_step or Theme.s(300))

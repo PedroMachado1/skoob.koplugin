@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.7.0 — 2026-12-24
+
+- **Open linked books directly from the Hub (`main.lua`, `skoob_hub_pages.lua`, `l10n/pt_BR.lua`):**
+  - Added **Read book** (`Abrir livro`) as the primary button on Book Details and at the top of the Bookshelf hold context menu when a book has a saved local `doc_path` and isn't currently open.
+  - Switches documents inside the reader via `ui:switchDocument(doc_path)` or opens from the File Manager via `ReaderUI:showReader(doc_path)` after closing the Hub cleanly.
+  - Checks file existence before opening and offers to clear only the stale `doc_path` (preserving `edition_id`, `status`, `rating`, and sync progress) if the file was moved or deleted.
+- **Top-edge swipe command center support (`skoob_hub.lua`, `main.lua`):**
+  - Removed `stop_events_propagation = true` from `SkoobHub` and delegated downward swipes starting in the top edge zone (`<= 12.5%` / `64px` scaled) to `ui.menu:onSwipeShowMenu(ges)` (passing through to `active_widgets` when unhandled) so KOReader/ZenOS quick controls open normally.
+- **Safer link replacement & isolated page callbacks (`main.lua`, `skoob_hub.lua`, `skoob_hub_pages.lua`, `l10n/pt_BR.lua`):**
+  - `linkBook()` now prompts a `ConfirmBox` before replacing an existing link to a different edition (preventing accidental overwrites when browsing another book in the Hub while Book A is open). `on_linked` runs only after confirmation.
+  - Shows outlined **Change linked edition** instead of solid **Link this edition** when the open book is already linked to another edition.
+  - Stored `book_detail` callbacks per entry in `page_stack` and restored them via `applyTopPageCallbacks()` on `init()`, `pushPage()`, and `popPage()` so going Back never executes another book's callbacks.
+- **Docs & showcase (`README.md`, `assets/`):** refreshed README with Portuguese-first layout, cleaner summary, and 4 new showcase images.
+
 ## 2.6.0 — 2026-12-23
 
 - **Reuse Skoob metadata & cover for downloaded books (`skoob_metadata.lua`, `skoob_settings.lua`, `skoob_covers.lua`, `main.lua`, `skoob_hub_pages.lua`):**

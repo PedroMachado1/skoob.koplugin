@@ -207,6 +207,81 @@ function Skoob:documentPath()
     return nil
 end
 
+function Skoob:fileExists(path)
+    if type(path) ~= "string" or path == "" then
+        return false
+    end
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if ok_lfs and type(lfs) == "table" and type(lfs.attributes) == "function" then
+        return lfs.attributes(path, "mode") == "file"
+    end
+    local fh = io.open(path, "rb")
+    if fh == nil then
+        return false
+    end
+    fh:close()
+    return true
+end
+
+function Skoob:openLinkedBook(edition_id)
+    local digest, link = self:findLinkByEdition(edition_id)
+    if link == nil or type(link.doc_path) ~= "string" or link.doc_path == "" then
+        return { ok = false, reason = "no_doc_path" }
+    end
+
+    local doc_path = link.doc_path
+    if not self:fileExists(doc_path) then
+        UIManager:show(ConfirmBox:new({
+            text = _("File not found on device. Clear saved path?"),
+            ok_text = _("Clear path"),
+            cancel_text = _("Cancel"),
+            ok_callback = function()
+                link.doc_path = nil
+                self.settings:setLink(digest, link)
+                if self.active_hub then
+                    local top = self.active_hub:currentPage()
+                    if top and top.name == "book_detail" and type(top.data) == "table" and top.data.book
+                        and tonumber(top.data.book.edition_id) == tonumber(edition_id) then
+                        top.data.can_open_book = false
+                        top.data.can_manage_metadata = false
+                        top.data.metadata_applied = false
+                    end
+                    self.active_hub:refresh()
+                end
+                self:notify(_("Saved path cleared."), 2)
+            end,
+        }))
+        return { ok = false, reason = "missing_file" }
+    end
+
+    local hub = self.active_hub
+    if hub then
+        self.active_hub = nil
+        if type(hub.cancelCoverQueue) == "function" then
+            pcall(hub.cancelCoverQueue, hub)
+        end
+        UIManager:close(hub)
+    end
+
+    local ok_open, open_err
+    if self.ui and type(self.ui.switchDocument) == "function" then
+        ok_open, open_err = pcall(self.ui.switchDocument, self.ui, doc_path)
+    else
+        local ok_rui, ReaderUI = pcall(require, "apps/reader/readerui")
+        if not ok_rui or type(ReaderUI) ~= "table" or type(ReaderUI.showReader) ~= "function" then
+            self:notify(T(_("Could not open book (%1)."), tostring(ReaderUI or _("error"))), 4)
+            return { ok = false, reason = "no_reader_ui" }
+        end
+        ok_open, open_err = pcall(ReaderUI.showReader, ReaderUI, doc_path)
+    end
+
+    if not ok_open then
+        self:notify(T(_("Could not open book (%1)."), tostring(open_err or _("error"))), 4)
+        return { ok = false, reason = "open_failed", error = open_err }
+    end
+    return { ok = true, doc_path = doc_path }
+end
+
 function Skoob:docProps()
     local props = (self.ui and self.ui.doc_props) or {}
     local raw = {}
@@ -1004,10 +1079,14 @@ function Skoob:openHub(opts)
             self:showBookDetail(book)
         end,
         on_search_link = function(book)
-            self:linkBook(book, { skip_metadata_prompt = true })
-            local ob = self.settings:outbox()
-            hub:update({ outbox = ob, pending_count = #ob })
-            self:showBookDetail(book, { trigger_metadata_sync = true })
+            self:linkBook(book, {
+                skip_metadata_prompt = true,
+                on_linked = function()
+                    local ob = self.settings:outbox()
+                    hub:update({ outbox = ob, pending_count = #ob })
+                    self:showBookDetail(book, { trigger_metadata_sync = true })
+                end,
+            })
         end,
         on_profile_refresh = function()
             self:refreshHubProfile(true)
@@ -1022,6 +1101,16 @@ function Skoob:openHub(opts)
         end,
         on_open_settings = function()
             self:showSettingsDialog()
+        end,
+        on_top_swipe = function(ges)
+            local menu = self.ui and self.ui.menu
+            if type(menu) == "table" and type(menu.onSwipeShowMenu) == "function" then
+                local ok, handled = pcall(menu.onSwipeShowMenu, menu, ges)
+                if ok and handled then
+                    return true
+                end
+            end
+            return false
         end,
         on_close = opts.on_close,
         on_widget_closed = function(closed)
@@ -1187,18 +1276,29 @@ function Skoob:showShelfBookActions(book)
     local edition_id = tonumber(book.edition_id)
     local cur_link = self:currentLink()
     local is_linked = cur_link ~= nil and tonumber(cur_link.edition_id) == edition_id
-    local actions = {
-        {
-            id = "details",
-            label = _("Details"),
+    local _matched_digest, matched_link = self:findLinkByEdition(edition_id)
+    local can_open_book = (not is_linked) and matched_link ~= nil
+        and type(matched_link.doc_path) == "string" and matched_link.doc_path ~= ""
+    local actions = {}
+    if can_open_book then
+        actions[#actions + 1] = {
+            id = "open_book",
+            label = _("Read book"),
             icon = "detail",
-            callback = function() self:showBookDetail(book) end,
-        },
-        {
-            id = "status",
-            label = _("Status"),
-            icon = "status",
-            callback = function()
+            callback = function() self:openLinkedBook(edition_id) end,
+        }
+    end
+    actions[#actions + 1] = {
+        id = "details",
+        label = _("Details"),
+        icon = "detail",
+        callback = function() self:showBookDetail(book) end,
+    }
+    actions[#actions + 1] = {
+        id = "status",
+        label = _("Status"),
+        icon = "status",
+        callback = function()
                 self:showStatusDialog({
                     edition_id = edition_id,
                     title = book.title,
@@ -1216,12 +1316,12 @@ function Skoob:showShelfBookActions(book)
                     if self.active_hub then self.active_hub:refresh() end
                 end)
             end,
-        },
-        {
-            id = "rate",
-            label = _("Rate"),
-            icon = "star",
-            callback = function()
+    }
+    actions[#actions + 1] = {
+        id = "rate",
+        label = _("Rate"),
+        icon = "star",
+        callback = function()
                 self:showRatingDialog(nil, {
                     edition_id = edition_id,
                     title = book.title,
@@ -1239,7 +1339,6 @@ function Skoob:showShelfBookActions(book)
                     if self.active_hub then self.active_hub:refresh() end
                 end)
             end,
-        },
     }
     if is_linked then
         actions[#actions + 1] = {
@@ -1260,11 +1359,14 @@ function Skoob:showShelfBookActions(book)
     elseif self.digest ~= nil then
         actions[#actions + 1] = {
             id = "link",
-            label = _("Link this edition"),
+            label = cur_link ~= nil and _("Change linked edition") or _("Link this edition"),
             icon = "link",
             callback = function()
-                self:linkBook(book)
-                if self.active_hub then self.active_hub:refresh() end
+                self:linkBook(book, {
+                    on_linked = function()
+                        if self.active_hub then self.active_hub:refresh() end
+                    end,
+                })
             end,
         }
     end
@@ -2012,11 +2114,30 @@ end
 
 function Skoob:linkBook(book, link_opts)
     if self.digest == nil or book == nil or book.edition_id == nil then
-        return
+        return false
     end
     link_opts = type(link_opts) == "table" and link_opts or {}
 
     local prev_link = self.settings:getLink(self.digest)
+    local next_edition = tonumber(book.edition_id)
+    if type(prev_link) == "table" and prev_link.edition_id ~= nil
+        and tonumber(prev_link.edition_id) ~= next_edition
+        and not link_opts.confirmed_replace then
+        local prev_title = prev_link.title or tostring(prev_link.edition_id)
+        local next_title = book.title or book.book_title or tostring(next_edition)
+        UIManager:show(ConfirmBox:new({
+            text = T(_("The open book is already linked to \"%1\". Replace link with \"%2\"?"), prev_title, next_title),
+            ok_text = _("Replace link"),
+            cancel_text = _("Cancel"),
+            ok_callback = function()
+                local next_opts = shallowCopy(link_opts)
+                next_opts.confirmed_replace = true
+                self:linkBook(book, next_opts)
+            end,
+        }))
+        return false
+    end
+
     local doc_path = self:documentPath()
     local link = {
         edition_id = tonumber(book.edition_id),
@@ -2064,6 +2185,10 @@ function Skoob:linkBook(book, link_opts)
 
     self:notify(T(_("Linked to: %1"), link.title or tostring(link.edition_id)), 3)
 
+    if link_opts.on_linked then
+        link_opts.on_linked(link)
+    end
+
     if not link_opts.skip_metadata_prompt then
         local meta_mode = self.settings:metadataSyncMode()
         if meta_mode == "always" then
@@ -2075,6 +2200,7 @@ function Skoob:linkBook(book, link_opts)
             self:promptMetadataOnLink(book, link_opts.details, fetched_options, link_opts.after_metadata)
         end
     end
+    return true
 end
 
 function Skoob:showShelfSearchDialog(active_filter, return_fn)
@@ -2163,6 +2289,8 @@ function Skoob:showBookDetail(book, opts)
     local meta_digest = is_linked and self.digest or matched_digest
     local meta_doc_path = open_doc_path or (matched_link and matched_link.doc_path) or nil
     local can_manage_metadata = meta_digest ~= nil and type(meta_doc_path) == "string" and meta_doc_path ~= ""
+    local can_open_book = (not is_linked) and matched_link ~= nil
+        and type(matched_link.doc_path) == "string" and matched_link.doc_path ~= ""
 
     local details = nil
     local options = nil
@@ -2214,6 +2342,8 @@ function Skoob:showBookDetail(book, opts)
         progress_text = progress_text,
         is_linked = is_linked,
         can_link = self.digest ~= nil and not is_linked,
+        has_other_link = (not is_linked) and cur_link ~= nil and cur_link.edition_id ~= nil,
+        can_open_book = can_open_book,
         can_manage_metadata = can_manage_metadata,
         metadata_applied = can_manage_metadata and matched_link ~= nil and matched_link.metadata_applied == true,
         zlibrary_enabled = self.settings:isEnabled("zlibrary_enabled", false),
@@ -2221,123 +2351,143 @@ function Skoob:showBookDetail(book, opts)
         revealed_spoilers = {},
     }
 
-    local function attachDetailCallbacks(hub)
-        hub.on_detail_status = function(target_book)
-            self:showStatusDialog({
-                edition_id = edition_id,
-                title = (details and details.title) or target_book.title,
-                status = detail_data.status,
-                is_linked = detail_data.is_linked,
-            }, function(result)
-                if result and result.ok and result.status then
-                    detail_data.status = result.status
-                    book.status = result.status
+    local function makeDetailCallbacks()
+        local function refreshTarget()
+            if self.active_hub then
+                self.active_hub:refresh()
+            end
+        end
+        return {
+            on_detail_status = function(target_book)
+                self:showStatusDialog({
+                    edition_id = edition_id,
+                    title = (details and details.title) or target_book.title,
+                    status = detail_data.status,
+                    is_linked = detail_data.is_linked,
+                }, function(result)
+                    if result and result.ok and result.status then
+                        detail_data.status = result.status
+                        book.status = result.status
+                        for _i, item in ipairs(self.shelf_state.items or {}) do
+                            if tonumber(item.edition_id) == edition_id then
+                                item.status = result.status
+                            end
+                        end
+                    end
+                    refreshTarget()
+                end)
+            end,
+            on_detail_rate = function(target_book)
+                self:showRatingDialog(nil, {
+                    edition_id = edition_id,
+                    title = (details and details.title) or target_book.title,
+                    rating = detail_data.rating,
+                    is_linked = detail_data.is_linked,
+                }, function(result)
+                    if result and result.ok and result.rating ~= nil then
+                        detail_data.rating = result.rating
+                        book.rating = result.rating
+                        for _i, item in ipairs(self.shelf_state.items or {}) do
+                            if tonumber(item.edition_id) == edition_id then
+                                item.rating = result.rating
+                            end
+                        end
+                    end
+                    refreshTarget()
+                end)
+            end,
+            on_detail_comment = function()
+                local origin_hub = self.active_hub
+                self:showCommentUpdateDialog(function()
+                    if self.active_hub == origin_hub then
+                        self:showBookDetail(book, opts)
+                    end
+                end)
+            end,
+            on_detail_download = function(target_book)
+                self:downloadBookViaZlibrary(target_book or book, details)
+            end,
+            on_detail_sync = function()
+                local res = self:syncCurrentBook({ force = true })
+                if res and res.moved_to_reading then
+                    detail_data.status = "reading"
+                    book.status = "reading"
                     for _i, item in ipairs(self.shelf_state.items or {}) do
                         if tonumber(item.edition_id) == edition_id then
-                            item.status = result.status
+                            item.status = "reading"
                         end
                     end
                 end
-                hub:refresh()
-            end)
-        end
-        hub.on_detail_rate = function(target_book)
-            self:showRatingDialog(nil, {
-                edition_id = edition_id,
-                title = (details and details.title) or target_book.title,
-                rating = detail_data.rating,
-                is_linked = detail_data.is_linked,
-            }, function(result)
-                if result and result.ok and result.rating ~= nil then
-                    detail_data.rating = result.rating
-                    book.rating = result.rating
-                    for _i, item in ipairs(self.shelf_state.items or {}) do
-                        if tonumber(item.edition_id) == edition_id then
-                            item.rating = result.rating
+                if self.active_hub then
+                    local ob = self.settings:outbox()
+                    self.active_hub:update({ outbox = ob, pending_count = #ob })
+                end
+            end,
+            on_detail_open_book = function()
+                self:openLinkedBook(edition_id)
+            end,
+            on_detail_link = function(chosen)
+                self:linkBook(chosen, {
+                    details = details,
+                    options = options,
+                    on_linked = function(linked)
+                        meta_digest = self.digest
+                        meta_doc_path = self:documentPath() or (linked and linked.doc_path) or nil
+                        detail_data.is_linked = true
+                        detail_data.can_link = false
+                        detail_data.has_other_link = false
+                        detail_data.can_open_book = false
+                        detail_data.can_manage_metadata = meta_digest ~= nil and type(meta_doc_path) == "string" and meta_doc_path ~= ""
+                        detail_data.metadata_applied = linked ~= nil and linked.metadata_applied == true
+                        if linked then
+                            detail_data.status = linked.status or detail_data.status
+                            detail_data.rating = linked.rating or detail_data.rating
+                            local cur_pct = self:currentPercent()
+                            if cur_pct ~= nil then
+                                detail_data.progress_pct = cur_pct
+                                detail_data.progress_text = self:progressSummary(linked, cur_pct)
+                            end
                         end
+                        if self.active_hub then
+                            local ob = self.settings:outbox()
+                            self.active_hub:update({ outbox = ob, pending_count = #ob })
+                        end
+                    end,
+                    after_metadata = function(meta_res)
+                        if meta_res and meta_res.ok then
+                            detail_data.metadata_applied = true
+                        end
+                        refreshTarget()
+                    end,
+                })
+            end,
+            on_detail_apply_metadata = function(chosen)
+                self:applyBookMetadata(chosen or book, details, options, {
+                    digest = meta_digest,
+                    doc_path = meta_doc_path,
+                    after_fn = function(meta_res)
+                        if meta_res and meta_res.ok then
+                            detail_data.metadata_applied = true
+                        end
+                        refreshTarget()
+                    end,
+                })
+            end,
+            on_detail_restore_metadata = function()
+                self:restoreBookMetadata(function(res)
+                    if res and res.ok then
+                        detail_data.metadata_applied = false
                     end
-                end
-                hub:refresh()
-            end)
-        end
-        hub.on_detail_comment = function()
-            self:showCommentUpdateDialog(function()
-                if self.active_hub == hub then
-                    self:showBookDetail(book, opts)
-                end
-            end)
-        end
-        hub.on_detail_download = function(target_book)
-            self:downloadBookViaZlibrary(target_book or book, details)
-        end
-        hub.on_detail_sync = function()
-            local res = self:syncCurrentBook({ force = true })
-            if res and res.moved_to_reading then
-                detail_data.status = "reading"
-                book.status = "reading"
-                for _i, item in ipairs(self.shelf_state.items or {}) do
-                    if tonumber(item.edition_id) == edition_id then
-                        item.status = "reading"
-                    end
-                end
-            end
-            local ob = self.settings:outbox()
-            hub:update({ outbox = ob, pending_count = #ob })
-        end
-        hub.on_detail_link = function(chosen)
-            self:linkBook(chosen, {
-                details = details,
-                options = options,
-                after_metadata = function(meta_res)
-                    if meta_res and meta_res.ok then
-                        detail_data.metadata_applied = true
-                    end
-                    hub:refresh()
-                end,
-            })
-            local linked = self:currentLink()
-            meta_digest = self.digest
-            meta_doc_path = self:documentPath() or (linked and linked.doc_path) or nil
-            detail_data.is_linked = true
-            detail_data.can_link = false
-            detail_data.can_manage_metadata = meta_digest ~= nil and type(meta_doc_path) == "string" and meta_doc_path ~= ""
-            detail_data.metadata_applied = linked ~= nil and linked.metadata_applied == true
-            if linked then
-                detail_data.status = linked.status or detail_data.status
-                detail_data.rating = linked.rating or detail_data.rating
-                local cur_pct = self:currentPercent()
-                if cur_pct ~= nil then
-                    detail_data.progress_pct = cur_pct
-                    detail_data.progress_text = self:progressSummary(linked, cur_pct)
-                end
-            end
-            local ob = self.settings:outbox()
-            hub:update({ outbox = ob, pending_count = #ob })
-        end
-        hub.on_detail_apply_metadata = function(chosen)
-            self:applyBookMetadata(chosen or book, details, options, {
-                digest = meta_digest,
-                doc_path = meta_doc_path,
-                after_fn = function(meta_res)
-                    if meta_res and meta_res.ok then
-                        detail_data.metadata_applied = true
-                    end
-                    hub:refresh()
-                end,
-            })
-        end
-        hub.on_detail_restore_metadata = function()
-            self:restoreBookMetadata(function(res)
-                if res and res.ok then
-                    detail_data.metadata_applied = false
-                end
-                hub:refresh()
-            end, {
-                digest = meta_digest,
-                doc_path = meta_doc_path,
-            })
-        end
+                    refreshTarget()
+                end, {
+                    digest = meta_digest,
+                    doc_path = meta_doc_path,
+                })
+            end,
+        }
     end
+
+    local detail_callbacks = makeDetailCallbacks()
 
     local same_open_detail = self.active_hub and self.active_hub:currentPage()
         and self.active_hub:currentPage().name == "book_detail"
@@ -2347,22 +2497,21 @@ function Skoob:showBookDetail(book, opts)
 
     local target_hub = nil
     if same_open_detail then
-        attachDetailCallbacks(self.active_hub)
-        self.active_hub:currentPage().data = detail_data
+        local top = self.active_hub:currentPage()
+        top.data = detail_data
+        top.callbacks = detail_callbacks
+        self.active_hub:applyTopPageCallbacks()
         self.active_hub:refresh()
         target_hub = self.active_hub
     elseif self.active_hub and not direct_from_reader then
-        attachDetailCallbacks(self.active_hub)
-        self.active_hub:pushPage("book_detail", detail_data)
+        self.active_hub:pushPage("book_detail", detail_data, detail_callbacks)
         target_hub = self.active_hub
     else
         local hub = self:openHub({
             return_to_reader = direct_from_reader,
-            page_stack = { { name = "book_detail", data = detail_data } },
+            page_stack = { { name = "book_detail", data = detail_data, callbacks = detail_callbacks } },
             enqueue_covers = false,
         })
-        attachDetailCallbacks(hub)
-        hub:refresh()
         target_hub = hub
     end
 
