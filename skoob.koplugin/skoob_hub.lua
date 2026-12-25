@@ -31,6 +31,7 @@ local DETAIL_CALLBACK_KEYS = {
     "on_detail_status",
     "on_detail_rate",
     "on_detail_comment",
+    "on_detail_dates",
     "on_detail_download",
     "on_detail_sync",
     "on_detail_open_book",

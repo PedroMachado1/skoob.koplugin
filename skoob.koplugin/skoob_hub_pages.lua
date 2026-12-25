@@ -1,6 +1,7 @@
 local Canvas = require("skoob_canvas")
 local I18n = require("skoob_i18n")
 local Scroll = require("skoob_scroll")
+local Stats = require("skoob_stats")
 local Theme = require("skoob_theme")
 
 local _ = I18n._
@@ -848,10 +849,16 @@ function Pages.drawQueue(hub, bb, x, y, w, h, pal, m)
             sub = tostring(entry.rating) .. " ★"
         elseif kind == "status" and entry.status ~= nil then
             sub = hub.status_label_fn and hub.status_label_fn(entry.status) or tostring(entry.status)
+        elseif kind == "reading_dates" then
+            sub = Stats.formatRange(entry.started_at, entry.finished_at) or _("Reading dates")
         else
             sub = tostring(entry.value or entry.progress or entry.status or entry.text or "")
         end
-        local icon = (kind == "rating" and "star") or (kind == "status" and "status") or ((kind == "comment" or has_text) and "comment") or "sync"
+        local icon = (kind == "rating" and "star")
+            or (kind == "status" and "status")
+            or (kind == "reading_dates" and "clock")
+            or ((kind == "comment" or has_text) and "comment")
+            or "sync"
         local isz = Theme.s(22)
         Canvas.icon(bb, icon, x + pad, ry + math.floor((row_h - isz) / 2), isz, { pal = pal })
         local tx = x + pad + isz + m.gap_md
@@ -918,6 +925,25 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         or (data.can_open_book and hub.on_detail_open_book)
         or (data.can_link and hub.on_detail_link)
     local meta_row_exists = data.can_manage_metadata == true and (hub.on_detail_apply_metadata ~= nil or (data.metadata_applied and hub.on_detail_restore_metadata ~= nil))
+    local dates_row_exists = hub.on_detail_dates ~= nil
+    local dates_label = nil
+    if dates_row_exists then
+        local rdates = type(data.reading_dates) == "table" and data.reading_dates or {}
+        local latest_d = rdates[#rdates]
+        local range_txt = latest_d and Stats.formatRange(latest_d.started_at, latest_d.finished_at) or nil
+        if range_txt then
+            if #rdates > 1 then
+                dates_label = T(_("%1 (%2 reads)"), range_txt, tostring(#rdates))
+            else
+                dates_label = range_txt
+            end
+        elseif type(options.latest_reading_date) == "string" and options.latest_reading_date ~= "" then
+            local fallback_d = Stats.formatDisplay(options.latest_reading_date) or options.latest_reading_date
+            dates_label = T(_("Reading dates: %1"), fallback_d)
+        else
+            dates_label = _("Reading dates: Not set")
+        end
+    end
     local rating_card_h = 0
     if community then
         local rows_h = math.min(5, #community.items) * Theme.s(18) + Theme.s(20)
@@ -948,6 +974,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     local total_h = m.gap_sm + header_h + m.gap_md + act_row_h + m.gap_sm
     if primary_exists then total_h = total_h + Theme.s(46) + m.gap_md end
     if meta_row_exists then total_h = total_h + Theme.s(40) + m.gap_md end
+    if dates_row_exists then total_h = total_h + Theme.s(40) + m.gap_md end
     if community then total_h = total_h + rating_card_h + m.gap_md end
     if #syn_lines > 0 then
         total_h = total_h + Theme.s(28) + (#syn_lines * syn_line_h) + (is_long and Theme.s(36) or 0) + m.gap_md
@@ -1138,6 +1165,22 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
             end
         end
         cy = cy + mh + m.gap_md
+    end
+
+    if dates_row_exists then
+        local dh = Theme.s(40)
+        if cy + dh > y and cy < y + h then
+            Canvas.pill(bb, px, cy, inner_w, dh, dates_label or _("Reading dates"), {
+                active = false,
+                pal = pal,
+                icon = "clock",
+                face = Theme.face("small"),
+            })
+            Canvas.hit(hub, px, cy, inner_w, dh, function()
+                hub.on_detail_dates(details.edition_id and details or book)
+            end, "detail:dates")
+        end
+        cy = cy + dh + m.gap_md
     end
 
     if community then

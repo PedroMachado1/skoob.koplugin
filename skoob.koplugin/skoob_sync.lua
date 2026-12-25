@@ -1,3 +1,5 @@
+local Stats = require("skoob_stats")
+
 local Sync = {}
 Sync.__index = Sync
 
@@ -68,21 +70,253 @@ function Sync:today()
     return self.date(self.now())
 end
 
-function Sync:queueOp(op)
-    local queue = self.settings:outbox()
-    local next_queue = {}
+function Sync.extractRemotePercent(history_item, edition_pages)
+    if type(history_item) ~= "table" then
+        return nil
+    end
+    local h = type(history_item.history) == "table" and history_item.history or history_item
+    local prog = tonumber(h.progress)
+    if prog ~= nil then
+        return clamp(prog / 100, 0, 1)
+    end
+    local read_pages = tonumber(h.read_pages)
+    local total = tonumber(edition_pages)
+    if read_pages ~= nil and total ~= nil and total > 0 then
+        return clamp(read_pages / total, 0, 1)
+    end
+    return nil
+end
 
-    for _i, existing in ipairs(queue) do
-        local same_target = existing.type == op.type and tostring(existing.edition_id) == tostring(op.edition_id)
-        local should_replace = same_target
-            and not (op.type == "progress" and op.text ~= nil and op.text ~= "")
-            and not (existing.type == "progress" and existing.text ~= nil and existing.text ~= "")
-        if not should_replace then
-            next_queue[#next_queue + 1] = existing
+local function normalizeEntries(remote_items)
+    local out = {}
+    if type(remote_items) ~= "table" then
+        return out
+    end
+    for _i, item in ipairs(remote_items) do
+        if type(item) == "table" then
+            out[#out + 1] = {
+                id = (item.id ~= nil and item.id ~= "") and tostring(item.id) or nil,
+                started_at = Stats.parseDate(item.started_at),
+                finished_at = Stats.parseDate(item.finished_at),
+            }
+        end
+    end
+    return out
+end
+
+local function entriesEqual(a, b)
+    if #a ~= #b then
+        return false
+    end
+    for i = 1, #a do
+        local ea, eb = a[i], b[i]
+        if ea.id ~= eb.id or ea.started_at ~= eb.started_at or ea.finished_at ~= eb.finished_at then
+            return false
+        end
+    end
+    return true
+end
+
+function Sync.mergeReadingDates(remote_items, target, opts)
+    opts = type(opts) == "table" and opts or {}
+    local mode = opts.mode or "sync"
+    local today = opts.today
+    local overwrite = opts.overwrite_existing == true
+
+    local original = normalizeEntries(remote_items)
+    local entries = {}
+    for i, e in ipairs(original) do
+        entries[i] = { id = e.id, started_at = e.started_at, finished_at = e.finished_at }
+    end
+
+    local target_start = target and Stats.parseDate(target.started_at) or nil
+    local target_finish = target and Stats.parseDate(target.finished_at) or nil
+
+    if mode ~= "delete_index" then
+        if target_start == nil and target_finish == nil then
+            return { payload = nil, entries = entries, changed = false, err = "empty" }
+        end
+        if target_start and target_finish and target_start > target_finish then
+            return { payload = nil, entries = entries, changed = false, err = "invalid_order" }
         end
     end
 
-    next_queue[#next_queue + 1] = op
+    if mode == "delete_index" then
+        local idx = tonumber(opts.index)
+        if idx ~= nil and idx >= 1 and idx <= #entries then
+            table.remove(entries, idx)
+        end
+    elseif mode == "replace_index" then
+        local idx = tonumber(opts.index)
+        if idx ~= nil and entries[idx] ~= nil then
+            local e = entries[idx]
+            e.started_at = target_start
+            e.finished_at = target_finish
+        else
+            return { payload = nil, entries = entries, changed = false, err = "invalid_index" }
+        end
+    elseif mode == "append" then
+        entries[#entries + 1] = {
+            id = nil,
+            started_at = target_start,
+            finished_at = target_finish,
+        }
+    elseif mode == "reread" then
+        local target_idx = nil
+        for i, e in ipairs(entries) do
+            if e.finished_at == nil then
+                target_idx = i
+                break
+            end
+        end
+        if target_idx == nil and today then
+            for i = #entries, 1, -1 do
+                local e = entries[i]
+                if e.started_at == today and (e.finished_at == nil or e.finished_at == today) then
+                    target_idx = i
+                    break
+                end
+            end
+        end
+        if target_idx ~= nil then
+            local e = entries[target_idx]
+            if target_start ~= nil then
+                e.started_at = target_start
+            end
+            if target_finish ~= nil then
+                e.finished_at = target_finish
+            end
+            if e.started_at and e.finished_at and e.started_at > e.finished_at then
+                e.started_at = target_start or e.finished_at
+            end
+        else
+            entries[#entries + 1] = {
+                id = nil,
+                started_at = target_start,
+                finished_at = target_finish,
+            }
+        end
+    else
+        -- mode == "sync"
+        if #entries == 0 then
+            entries[1] = {
+                id = nil,
+                started_at = target_start,
+                finished_at = target_finish,
+            }
+        else
+            local target_idx = nil
+            for i, e in ipairs(entries) do
+                if e.finished_at == nil then
+                    target_idx = i
+                    break
+                end
+            end
+            if target_idx == nil and today then
+                for i = #entries, 1, -1 do
+                    local e = entries[i]
+                    if e.started_at == today or e.finished_at == today then
+                        target_idx = i
+                        break
+                    end
+                end
+            end
+            if target_idx == nil then
+                target_idx = #entries
+            end
+            local e = entries[target_idx]
+            if overwrite then
+                if target_start ~= nil then
+                    e.started_at = target_start
+                end
+                if target_finish ~= nil then
+                    e.finished_at = target_finish
+                end
+                if e.started_at and e.finished_at and e.started_at > e.finished_at then
+                    e.started_at = target_start or e.finished_at
+                end
+            else
+                if target_start ~= nil and (e.started_at == nil or (today and e.started_at == today and target_start < today)) then
+                    e.started_at = target_start
+                end
+                if target_finish ~= nil and (e.finished_at == nil or (today and e.finished_at == today)) then
+                    e.finished_at = target_finish
+                end
+                if e.started_at and e.finished_at and e.started_at > e.finished_at then
+                    e.started_at = e.finished_at
+                end
+            end
+        end
+    end
+
+    local changed = not entriesEqual(original, entries)
+    local payload = {}
+    for i, e in ipairs(entries) do
+        local item = {}
+        if e.id ~= nil and e.id ~= "" then
+            item.id = e.id
+        end
+        if e.started_at ~= nil then
+            item.started_at = Stats.toSkoobIso(e.started_at)
+        end
+        if e.finished_at ~= nil then
+            item.finished_at = Stats.toSkoobIso(e.finished_at)
+        end
+        payload[i] = item
+    end
+
+    return {
+        payload = payload,
+        entries = entries,
+        changed = changed,
+        err = nil,
+    }
+end
+
+function Sync:queueOp(op)
+    local queue = self.settings:outbox()
+    local next_queue = {}
+    local deferred_dates = {}
+
+    if op.type == "reading_dates" and (op.mode == "sync" or op.mode == "reread" or op.mode == nil) then
+        local merged_op = {}
+        for k, v in pairs(op) do
+            merged_op[k] = v
+        end
+        for _i, existing in ipairs(queue) do
+            local same_target = existing.type == "reading_dates"
+                and tostring(existing.edition_id) == tostring(op.edition_id)
+                and (existing.mode or "sync") == (op.mode or "sync")
+            if same_target then
+                merged_op.started_at = op.started_at or existing.started_at
+                merged_op.finished_at = op.finished_at or existing.finished_at
+                merged_op.overwrite_existing = (op.overwrite_existing == true) or (existing.overwrite_existing == true)
+                merged_op.title = op.title or existing.title
+            else
+                next_queue[#next_queue + 1] = existing
+            end
+        end
+        next_queue[#next_queue + 1] = merged_op
+    else
+        for _i, existing in ipairs(queue) do
+            local same_edition = tostring(existing.edition_id) == tostring(op.edition_id)
+            local same_target = existing.type == op.type and same_edition
+            local should_replace = same_target
+                and not (op.type == "progress" and op.text ~= nil and op.text ~= "")
+                and not (existing.type == "progress" and existing.text ~= nil and existing.text ~= "")
+            if should_replace then
+                -- replaced by newer op
+            elseif (op.type == "status" or op.type == "progress") and existing.type == "reading_dates" and same_edition then
+                deferred_dates[#deferred_dates + 1] = existing
+            else
+                next_queue[#next_queue + 1] = existing
+            end
+        end
+        next_queue[#next_queue + 1] = op
+        for _i, d_op in ipairs(deferred_dates) do
+            next_queue[#next_queue + 1] = d_op
+        end
+    end
 
     while #next_queue > MAX_OUTBOX_ITEMS do
         table.remove(next_queue, 1)
@@ -91,13 +325,39 @@ function Sync:queueOp(op)
     self.settings:setOutbox(next_queue)
 end
 
-function Sync:recordProgressSynced(digest, progress_type, progress_value, history_id, is_comment)
+function Sync:recordReadingDatesSynced(digest, entries, target_dates)
+    local link = self.settings:getLink(digest)
+    if link == nil then
+        return
+    end
+    if type(entries) == "table" then
+        link.reading_dates = entries
+        local latest = entries[#entries]
+        link.started_at = latest and latest.started_at or nil
+        link.finished_at = latest and latest.finished_at or nil
+    end
+    if type(target_dates) == "table" and target_dates.started_at ~= nil and target_dates.started_at ~= "" then
+        link.started_at_synced = target_dates.started_at
+    end
+    link.synced_at = self.now()
+    self.settings:setLink(digest, link)
+end
+
+function Sync:recordProgressSynced(digest, progress_type, progress_value, history_id, is_comment, percent, allow_regression)
     local link = self.settings:getLink(digest)
     if link == nil then
         return
     end
     link.last_progress_type = progress_type
     link.last_progress_value = progress_value
+    if type(percent) == "number" then
+        local p = clamp(percent, 0, 1)
+        if allow_regression or link.status == "rereading" then
+            link.remote_progress_pct = p
+        else
+            link.remote_progress_pct = math.max(tonumber(link.remote_progress_pct) or 0, p)
+        end
+    end
     link.synced_at = self.now()
     if not is_comment and history_id ~= nil and history_id ~= "" then
         link.history_entry = {
@@ -114,6 +374,17 @@ function Sync:recordStatusSynced(digest, status)
         return
     end
     link.status = status
+    if status == "rereading" then
+        link.last_progress_type = nil
+        link.last_progress_value = nil
+        link.remote_progress_pct = nil
+        link.history_entry = nil
+        link.synced_finished = nil
+        link.started_at_synced = nil
+        link.reread_since = self:today()
+    elseif status == "read" then
+        link.synced_finished = true
+    end
     link.synced_at = self.now()
     self.settings:setLink(digest, link)
 end
@@ -238,6 +509,177 @@ function Sync:sendProgressWithAutoReading(digest, link, op, timeout, api_options
     return data, status, err, history_id, updated, moved_to_reading
 end
 
+function Sync:sendReadingDates(op, timeout, api_options)
+    if type(self.api.getReadingDates) ~= "function" or type(self.api.setReadingDates) ~= "function" then
+        return nil, nil, "unsupported", nil, false
+    end
+
+    local resp, status, err = self.api:getReadingDates(op.edition_id, timeout, api_options)
+    local remote_items = {}
+    if resp ~= nil then
+        if type(resp) == "table" and type(resp.items) == "table" then
+            remote_items = resp.items
+        elseif type(resp) == "table" and type(resp.dates) == "table" then
+            remote_items = resp.dates
+        end
+    elseif status == 404 then
+        remote_items = {}
+    else
+        return nil, status, err, nil, false
+    end
+
+    local merged = Sync.mergeReadingDates(remote_items, {
+        started_at = op.started_at,
+        finished_at = op.finished_at,
+    }, {
+        mode = op.mode or "sync",
+        index = op.index,
+        today = self:today(),
+        overwrite_existing = op.overwrite_existing == true,
+    })
+
+    if merged.err ~= nil then
+        return nil, 400, merged.err, nil, false
+    end
+
+    if not merged.changed then
+        self:recordReadingDatesSynced(op.digest, merged.entries, op)
+        return {}, 200, nil, merged.entries, true
+    end
+
+    local put_data, put_status, put_err = self.api:setReadingDates(op.edition_id, merged.payload, timeout, api_options)
+    if put_data ~= nil then
+        self:recordReadingDatesSynced(op.digest, merged.entries, op)
+        return put_data, put_status, nil, merged.entries, false
+    end
+
+    return nil, put_status, put_err, nil, false
+end
+
+function Sync:syncReadingDates(digest, dates, opts)
+    opts = opts or {}
+    local link = self.settings:getLink(digest)
+    if link == nil or link.edition_id == nil then
+        return { state = "unlinked" }
+    end
+
+    if type(self.api.getReadingDates) ~= "function" or type(self.api.setReadingDates) ~= "function" then
+        return { state = "unsupported" }
+    end
+
+    local op = {
+        type = "reading_dates",
+        digest = digest,
+        edition_id = link.edition_id,
+        title = link.title,
+        started_at = dates and Stats.parseDate(dates.started_at) or nil,
+        finished_at = dates and Stats.parseDate(dates.finished_at) or nil,
+        mode = opts.mode or "sync",
+        index = opts.index,
+        overwrite_existing = opts.overwrite_existing == true,
+        created_at = self.now(),
+    }
+
+    if opts.offline then
+        self:queueOp(op)
+        return { state = "queued", started_at = op.started_at, finished_at = op.finished_at }
+    end
+
+    local data, status, err, entries, unchanged = self:sendReadingDates(op, opts.timeout, opts.api_options)
+    if data ~= nil then
+        if unchanged then
+            return { state = "unchanged", entries = entries, started_at = op.started_at, finished_at = op.finished_at }
+        end
+        return { state = "sent", entries = entries, status = status, started_at = op.started_at, finished_at = op.finished_at }
+    end
+
+    if isAuthFailure(status) then
+        self:queueOp(op)
+        return { state = "auth_failed", status = status, err = err }
+    end
+
+    if isRetryableFailure(status) then
+        self:queueOp(op)
+        return { state = "queued", status = status, err = err, started_at = op.started_at, finished_at = op.finished_at }
+    end
+
+    return { state = "rejected", status = status, err = err }
+end
+
+function Sync:syncFinishedBook(digest, opts)
+    opts = opts or {}
+    local link = self.settings:getLink(digest)
+    if link == nil or link.edition_id == nil then
+        return { state = "unlinked" }
+    end
+
+    local status_res = nil
+    if link.status ~= "read" or opts.force_status then
+        status_res = self:setStatus(digest, "read", {
+            offline = opts.offline,
+            timeout = opts.timeout,
+            api_options = opts.api_options,
+        })
+        if status_res.state == "auth_failed" or status_res.state == "rejected" then
+            return { state = status_res.state, status_res = status_res }
+        end
+    end
+
+    local dates_res = nil
+    local has_dates = (opts.started_at ~= nil and opts.started_at ~= "")
+        or (opts.finished_at ~= nil and opts.finished_at ~= "")
+    if opts.sync_dates ~= false and has_dates then
+        dates_res = self:syncReadingDates(digest, {
+            started_at = opts.started_at,
+            finished_at = opts.finished_at,
+        }, {
+            mode = opts.mode or "sync",
+            overwrite_existing = true,
+            offline = opts.offline,
+            timeout = opts.timeout,
+            api_options = opts.api_options,
+        })
+        if dates_res.state == "auth_failed" then
+            return { state = "auth_failed", status_res = status_res, dates_res = dates_res }
+        end
+    end
+
+    local rating_res = nil
+    local rating_num = tonumber(opts.rating)
+    if rating_num ~= nil and rating_num >= 1 and rating_num <= 5 then
+        local refreshed_link = self.settings:getLink(digest) or link
+        if not refreshed_link.rating or tonumber(refreshed_link.rating) == 0 then
+            rating_res = self:setRating(digest, rating_num, {
+                offline = opts.offline,
+                timeout = opts.timeout,
+                api_options = opts.api_options,
+            })
+        end
+    end
+
+    local final_link = self.settings:getLink(digest)
+    if final_link ~= nil then
+        final_link.synced_finished = true
+        self.settings:setLink(digest, final_link)
+    end
+
+    local state = "sent"
+    if (status_res and status_res.state == "queued") or (dates_res and dates_res.state == "queued") then
+        state = "queued"
+    elseif (status_res == nil) and (dates_res == nil or dates_res.state == "unchanged") then
+        state = "unchanged"
+    elseif dates_res and dates_res.state == "rejected" then
+        state = "partial"
+    end
+
+    return {
+        state = state,
+        status_res = status_res,
+        dates_res = dates_res,
+        rating_res = rating_res,
+    }
+end
+
 function Sync:pushProgress(digest, percent, opts)
     opts = opts or {}
     local link = self.settings:getLink(digest)
@@ -245,10 +687,32 @@ function Sync:pushProgress(digest, percent, opts)
         return { state = "unlinked" }
     end
 
+    if opts.auto and (link.status == "read" or link.status == "abandoned") then
+        return { state = "skipped_finished", status = link.status }
+    end
+
+    local p = clamp(tonumber(percent) or 0, 0, 1)
     local mode = opts.mode or self.settings:progressMode()
-    local progress_type, progress_value = Sync.computeProgress(mode, percent, link.pages)
+    local progress_type, progress_value = Sync.computeProgress(mode, p, link.pages)
     local clean_text = trim(opts.text)
     local has_comment = clean_text ~= ""
+
+    if link.status ~= "rereading" and not has_comment and not opts.allow_regression then
+        local regressed_local = link.last_progress_type == progress_type
+            and link.last_progress_value ~= nil
+            and progress_value < link.last_progress_value
+        local regressed_remote = tonumber(link.remote_progress_pct) ~= nil
+            and (p + 0.005) < tonumber(link.remote_progress_pct)
+        if regressed_local or regressed_remote then
+            return {
+                state = "regressed",
+                progress_type = progress_type,
+                progress_value = progress_value,
+                remote_pct = tonumber(link.remote_progress_pct),
+                last_value = link.last_progress_value,
+            }
+        end
+    end
 
     if not opts.force and not has_comment
         and link.last_progress_type == progress_type
@@ -260,8 +724,11 @@ function Sync:pushProgress(digest, percent, opts)
         type = "progress",
         digest = digest,
         edition_id = link.edition_id,
+        title = link.title,
         progress_type = progress_type,
         progress_value = progress_value,
+        percent = p,
+        allow_regression = opts.allow_regression == true,
         text = has_comment and clean_text or nil,
         is_spoiler = opts.is_spoiler,
         created_at = self.now(),
@@ -281,7 +748,7 @@ function Sync:pushProgress(digest, percent, opts)
     )
 
     if data ~= nil then
-        self:recordProgressSynced(digest, progress_type, progress_value, history_id, has_comment)
+        self:recordProgressSynced(digest, progress_type, progress_value, history_id, has_comment, p, opts.allow_regression)
         return {
             state = "sent",
             progress_type = progress_type,
@@ -316,6 +783,7 @@ function Sync:setStatus(digest, book_status, opts)
         type = "status",
         digest = digest,
         edition_id = link.edition_id,
+        title = link.title,
         status = book_status,
         created_at = self.now(),
     }
@@ -356,6 +824,7 @@ function Sync:setRating(digest, rating, opts)
         type = "rating",
         digest = digest,
         edition_id = link.edition_id,
+        title = link.title,
         rating = num,
         created_at = self.now(),
     }
@@ -404,7 +873,7 @@ function Sync:flushOutbox(opts)
             local _err, history_id
             data, status, _err, history_id = self:sendProgressWithAutoReading(op.digest, link, op, opts.timeout)
             if data ~= nil then
-                self:recordProgressSynced(op.digest, op.progress_type, op.progress_value, history_id, has_comment)
+                self:recordProgressSynced(op.digest, op.progress_type, op.progress_value, history_id, has_comment, op.percent, op.allow_regression)
             end
         elseif op.type == "status" then
             data, status = self.api:setBookStatus(op.edition_id, op.status, opts.timeout)
@@ -416,13 +885,15 @@ function Sync:flushOutbox(opts)
             if data ~= nil then
                 self:recordRatingSynced(op.digest, op.rating)
             end
+        elseif op.type == "reading_dates" then
+            data, status = self:sendReadingDates(op, opts.timeout)
         else
             dropped = dropped + 1
             data = true
         end
 
         if data ~= nil then
-            if op.type == "progress" or op.type == "status" or op.type == "rating" then
+            if op.type == "progress" or op.type == "status" or op.type == "rating" or op.type == "reading_dates" then
                 sent = sent + 1
             end
         elseif isAuthFailure(status) then

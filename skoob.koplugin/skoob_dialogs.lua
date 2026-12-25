@@ -20,12 +20,12 @@ local function withLoading(text, fn)
             UIManager:forceRePaint()
         end)
     end
-    local ok, r1, r2, r3 = pcall(fn)
+    local ok, r1, r2, r3, r4 = pcall(fn)
     UIManager:close(msg)
     if not ok then
         error(r1)
     end
-    return r1, r2, r3
+    return r1, r2, r3, r4
 end
 
 local BaseSheet = InputContainer:extend({

@@ -563,4 +563,21 @@ function Api:getReadingGoal(year, timeout, options)
     }, timeout, options)
 end
 
+function Api:getReadingDates(edition_id, timeout, options)
+    return self:authedRequest("GET", "v1/book/" .. tostring(edition_id) .. "/reading-dates", nil, nil, timeout, options)
+end
+
+function Api:setReadingDates(edition_id, dates, timeout, options)
+    local opts = {}
+    if type(options) == "table" then
+        for k, v in pairs(options) do
+            opts[k] = v
+        end
+    end
+    opts.expect_json = false
+    return self:authedRequest("PUT", "v1/book/" .. tostring(edition_id) .. "/reading-dates", {
+        dates = dates,
+    }, nil, timeout, opts)
+end
+
 return Api

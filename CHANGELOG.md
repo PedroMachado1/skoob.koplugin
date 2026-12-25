@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.8.0 — 2026-12-25
+
+- **Reading dates sync (`skoob_stats.lua`, `skoob_api.lua`, `skoob_sync.lua`, `main.lua`, `skoob_hub.lua`, `skoob_hub_pages.lua`):**
+  - Added `GET`/`PUT v1/book/{edition_id}/reading-dates` (`YYYY-MM-DDT00:00:00.000-03:00`) using pure civil-date math (safe for pre-1970 years on 32-bit Kindles) and UTC normalization.
+  - Automatically extracts real start/finish dates from KOReader's `statistics.sqlite3` (ignoring brief accidental opens `< 30s` / `< 2 pages` and today's reopen on older finished books), with fallback to `summary.modified`.
+  - Always performs `GET` + merge + `PUT` preserving existing reading entries and IDs (supports multiple rereads), skips `PUT` when unchanged, and queues offline updates in the outbox (ordered after `status`/`progress`).
+  - Added manual reading dates editor in Book Details, Bookshelf hold context menu, and Reader Main Menu, with a **Use KOReader dates** shortcut and support for editing individual reread entries.
+  - Added `reading_dates` display on the Queue tab and a dedicated `on_detail_dates` callback isolated per page in `SkoobHub`.
+- **Finished & older books flow (`skoob_sync.lua`, `main.lua`):**
+  - Added `Sync:syncFinishedBook` so already-finished books update status to `read` + real reading dates (+ optional native rating) **without** calling `POST v1/book/history` dated today.
+  - Prompts to sync as **Read** (or **Edit dates & sync**) when linking or manually syncing a book already finished in KOReader, and disables `auto_sync` for `read`/`abandoned` books (except when status is `rereading`).
+  - Rearms `auto_sync` when switching a linked book to `rereading` and cancels it when switching to `read`/`abandoned`.
+- **General sync safeguards & native summary sync (`skoob_stats.lua`, `skoob_sync.lua`, `main.lua`, `skoob_dialogs.lua`):**
+  - Added anti-jump `PositionTracker` (requires 3 small forward turns after a sudden jump before confirming a new anchor).
+  - Added local and remote progress anti-regression guard with confirmation dialog on manual sync; switching to `rereading` resets progress tracking and sets `reread_since`.
+  - Added automatic `started_at` backfill on progress sync and native KOReader `summary.status` / `summary.rating` sync.
+  - Added **Sync reading dates** and **Sync KOReader status & rating** toggles (default on) in both Hub Settings and KOReader Main Menu.
+  - Fixed `Dialogs.withLoading` to forward 4 return values so `reading_dates` is never dropped when loading Book Details.
+- **Translations & tests (`l10n/pt_BR.lua`, `tests/test_skoob.lua`):** added 36 PT-BR translations (0 missing keys) and unit tests covering date parsing, mock SQLite extraction, anti-jump, API contract, reread merge, `syncFinishedBook`, outbox ordering, anti-regression, `withLoading` 4-value return, and UI parity.
+
 ## 2.7.0 — 2026-12-24
 
 - **Open linked books directly from the Hub (`main.lua`, `skoob_hub_pages.lua`, `l10n/pt_BR.lua`):**

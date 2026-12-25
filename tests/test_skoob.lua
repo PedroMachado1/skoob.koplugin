@@ -786,7 +786,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.7.0", "_meta version")
+assert_eq(meta.version, "2.8.0", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -866,7 +866,7 @@ local pt_catalog = dofile("skoob.koplugin/l10n/pt_BR.lua")
 local lua_files = {
     "main.lua", "_meta.lua", "skoob_theme.lua", "skoob_canvas.lua",
     "skoob_scroll.lua", "skoob_dialogs.lua", "skoob_popup.lua",
-    "skoob_hub_pages.lua", "skoob_hub.lua",
+    "skoob_hub_pages.lua", "skoob_hub.lua", "skoob_stats.lua",
 }
 local missing_i18n = {}
 for _i, fname in ipairs(lua_files) do
@@ -3544,6 +3544,438 @@ end)()
     stack_hub.on_detail_status()
     stack_hub.on_detail_sync()
     assert_eq(table.concat(cb_log, ","), "status:A,status:B,status:A,sync:A", "popPage restores Book A's exact callbacks")
+end)();
+
+-- Reading dates, finished books & sync robustness tests
+(function()
+    local Stats = require("skoob_stats")
+
+    -- 1. Date parsing & formatting (including pre-1970 and UTC timezone shift)
+    assert_eq(Stats.parseDate("01/12/2026"), "2026-12-01", "parseDate DD/MM/YYYY")
+    assert_eq(Stats.parseDate("2026-12-05"), "2026-12-05", "parseDate YYYY-MM-DD")
+    assert_eq(Stats.parseDate("2026-12-01T00:00:00.000-03:00"), "2026-12-01", "parseDate ISO -03:00 same day")
+    assert_eq(Stats.parseDate("2026-11-30T21:00:00.000-03:00"), "2026-12-01", "parseDate ISO -03:00 UTC day rollover")
+    assert_eq(Stats.parseDate("2026-12-01T03:00:00.000Z"), "2026-12-01", "parseDate ISO Z")
+    assert_eq(Stats.parseDate("2026-12-01T01:00:00.000+03:00"), "2026-11-30", "parseDate ISO +03:00 UTC previous day")
+    assert_eq(Stats.parseDate("29/02/2024"), "2024-02-29", "parseDate leap year valid")
+    assert_eq(Stats.parseDate("29/02/2026"), nil, "parseDate non-leap year invalid")
+    assert_eq(Stats.parseDate("31/02/2026"), nil, "parseDate invalid Feb 31")
+    assert_eq(Stats.parseDate("15/06/1965"), "1965-06-15", "parseDate pre-epoch 1965 works without os.time")
+    assert_eq(Stats.parseDate("31/12/1949"), nil, "parseDate rejects year < 1950")
+    assert_eq(Stats.parseDate("26/12/2026", { max_date = "2026-12-25" }), nil, "parseDate rejects future date")
+    assert_eq(Stats.toSkoobIso("2026-12-01"), "2026-12-01T00:00:00.000-03:00", "toSkoobIso exact Skoob 5.7.1 format")
+    assert_eq(Stats.formatDisplay("2026-12-01"), "01/12/2026", "formatDisplay BR")
+    assert_eq(Stats.formatRange("2026-12-01", "2026-12-05"), "01/12/2026 – 05/12/2026", "formatRange both")
+    assert_eq(Stats.formatRange("2026-12-01", nil), "Início: 01/12/2026", "formatRange start only")
+    assert_eq(Stats.formatRange(nil, "2026-12-05"), "Término: 05/12/2026", "formatRange finish only")
+    assert_eq(Stats.formatRange(nil, nil), nil, "formatRange empty")
+
+    -- 2. extractReadingDates with mock SQLite (Reddit user case: finished Dec 1-5, reopened Dec 25)
+    local last_sql = {}
+    local function makeFakeSqlite(rows_before, rows_all)
+        return function(_path, _mode)
+            return {
+                exec = function(_self, sql)
+                    last_sql[#last_sql + 1] = sql
+                    if sql:find("FROM book", 1, true) then
+                        return { { "7" } }
+                    end
+                    local rows = sql:find("start_time <", 1, true) and rows_before or rows_all
+                    if not rows or #rows == 0 then
+                        return nil
+                    end
+                    local c1, c2, c3, c4 = {}, {}, {}, {}
+                    for i, r in ipairs(rows) do
+                        c1[i] = r[1]; c2[i] = r[2]; c3[i] = r[3]; c4[i] = r[4]
+                    end
+                    return { c1, c2, c3, c4 }
+                end,
+                close = function() end,
+            }
+        end
+    end
+
+    local d_reddit = Stats.extractReadingDates("md5_old", {
+        db_path = "/fake/statistics.sqlite3",
+        today = "2026-12-25",
+        is_finished = true,
+        exclude_after_ts = 1798220000,
+        doc_summary = { skoob_status = "read", modified = "2026-12-25" },
+        sqlite_open = makeFakeSqlite(
+            {
+                { "2026-11-20", 5, 1, 0.01 },   -- 5s accidental glance -> noise ignored
+                { "2026-12-01", 900, 20, 0.25 },
+                { "2026-12-05", 1200, 30, 1.0 },
+            },
+            {
+                { "2026-11-20", 5, 1, 0.01 },
+                { "2026-12-01", 900, 20, 0.25 },
+                { "2026-12-05", 1200, 30, 1.0 },
+                { "2026-12-25", 10, 1, 1.0 },
+            }
+        ),
+    })
+    assert_eq(d_reddit.started_at, "2026-12-01", "extractReadingDates ignores 5s noise day")
+    assert_eq(d_reddit.finished_at, "2026-12-05", "extractReadingDates ignores today reopen and prefers last_day over summary_mod==today")
+    assert_eq(d_reddit.source, "statistics", "extractReadingDates reports statistics source")
+
+    -- Fallback to summary.modified when SQLite unavailable
+    local d_fallback = Stats.extractReadingDates("md5_old", {
+        db_path = "/fake/missing.sqlite3",
+        today = "2026-12-25",
+        is_finished = true,
+        doc_summary = { skoob_status = "read", modified = "2026-12-04" },
+        sqlite_open = function() return nil end,
+    })
+    assert_eq(d_fallback.started_at, nil, "summary fallback leaves started_at nil")
+    assert_eq(d_fallback.finished_at, "2026-12-04", "summary fallback uses summary.modified")
+    assert_eq(d_fallback.source, "summary", "summary fallback reports summary source")
+
+    -- Reread filtering with since_date
+    local d_reread = Stats.extractReadingDates("md5_rr", {
+        db_path = "/fake/statistics.sqlite3",
+        today = "2026-12-25",
+        is_finished = true,
+        since_date = "2026-12-10",
+        sqlite_open = makeFakeSqlite({}, {
+            { "2026-01-05", 600, 20, 0.5 },
+            { "2026-01-10", 600, 20, 1.0 },
+            { "2026-12-12", 800, 25, 0.4 },
+            { "2026-12-20", 900, 30, 1.0 },
+        }),
+    })
+    assert_eq(d_reread.started_at, "2026-12-12", "reread since_date filters older read")
+    assert_eq(d_reread.finished_at, "2026-12-20", "reread keeps new finish date")
+
+    -- Whole book read today: exclude_after_ts returns empty -> retries without filter
+    local d_today = Stats.extractReadingDates("md5_today", {
+        db_path = "/fake/statistics.sqlite3",
+        today = "2026-12-25",
+        is_finished = true,
+        exclude_after_ts = 1798220000,
+        sqlite_open = makeFakeSqlite({}, {
+            { "2026-12-25", 1800, 120, 1.0 },
+        }),
+    })
+    assert_eq(d_today.started_at, "2026-12-25", "whole book read today falls back to full query")
+    assert_eq(d_today.finished_at, "2026-12-25", "whole book read today sets finished_at")
+
+    -- 3. PositionTracker anti-jump
+    local tracker = Stats.newPositionTracker(0.20, 200) -- tol = max(0.01, 5/200=0.025)
+    tracker:observe(0.22)
+    assert_eq(tracker:confirmedPercent(), 0.22, "small forward move updates anchor")
+    tracker:observe(0.85) -- jump to endnotes
+    assert_eq(tracker:confirmedPercent(), 0.22, "large jump ignored")
+    assert_eq(tracker:hasPendingJump(), true, "jump marked pending")
+    tracker:observe(0.23) -- returned near anchor
+    assert_eq(tracker:confirmedPercent(), 0.23, "returning near anchor cancels jump")
+    assert_eq(tracker:hasPendingJump(), false, "jump cleared after returning")
+    tracker:observe(0.50)
+    tracker:observe(0.51)
+    tracker:observe(0.52)
+    assert_eq(tracker:confirmedPercent(), 0.23, "2 turns after jump not confirmed yet")
+    tracker:observe(0.53)
+    assert_eq(tracker:confirmedPercent(), 0.53, "3 small turns after jump confirm new anchor")
+
+    -- 4. API getReadingDates & setReadingDates contract
+    local captured = {}
+    local rd_settings = makeMemSettings()
+    rd_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+    local rd_api = Api:new(rd_settings, function() end, {
+        now = function() return 1000 end,
+        http_request = function(req)
+            captured[#captured + 1] = { method = req.method, url = req.url }
+            req.sink('{"ok":true}')
+            return 1, 200
+        end,
+    })
+    local raw_bodies = {}
+    local orig_raw = rd_api.rawRequest
+    rd_api.rawRequest = function(self, method, path, body, query, tok, timeout, options)
+        raw_bodies[#raw_bodies + 1] = { method = method, path = path, body = body, expect_json = options and options.expect_json }
+        return orig_raw(self, method, path, body, query, tok, timeout, options)
+    end
+    rd_api:getReadingDates(777)
+    rd_api:setReadingDates(777, { { started_at = "2026-12-01T00:00:00.000-03:00", finished_at = "2026-12-05T00:00:00.000-03:00" } })
+    assert_eq(captured[1].method, "GET", "getReadingDates uses GET")
+    assert_eq(captured[1].url, "https://prd-api.skoob.com.br/api/v1/book/777/reading-dates", "getReadingDates exact path")
+    assert_eq(captured[2].method, "PUT", "setReadingDates uses PUT")
+    assert_eq(captured[2].url, "https://prd-api.skoob.com.br/api/v1/book/777/reading-dates", "setReadingDates exact path")
+    assert_eq(raw_bodies[2].expect_json, false, "setReadingDates sets expect_json=false")
+    assert_eq(raw_bodies[2].body.dates[1].started_at, "2026-12-01T00:00:00.000-03:00", "setReadingDates wraps dates array")
+
+    -- 5. Sync.mergeReadingDates
+    local m1 = Sync.mergeReadingDates({}, { started_at = "2026-12-01", finished_at = "2026-12-05" }, { today = "2026-12-25" })
+    assert_eq(m1.changed, true, "merge empty creates entry")
+    assert_eq(m1.payload[1].id, nil, "new entry omits id")
+    assert_eq(m1.payload[1].started_at, "2026-12-01T00:00:00.000-03:00", "merge serializes started_at ISO")
+    assert_eq(m1.payload[1].finished_at, "2026-12-05T00:00:00.000-03:00", "merge serializes finished_at ISO")
+
+    -- Entry auto-created today by Skoob is replaced preserving id
+    local m2 = Sync.mergeReadingDates(
+        { { id = "d1", started_at = "2026-12-25T00:00:00.000-03:00", finished_at = "2026-12-25T00:00:00.000-03:00" } },
+        { started_at = "2026-12-01", finished_at = "2026-12-05" },
+        { today = "2026-12-25", overwrite_existing = true }
+    )
+    assert_eq(m2.changed, true, "auto-today entry updated")
+    assert_eq(m2.payload[1].id, "d1", "existing id preserved")
+    assert_eq(m2.payload[1].started_at, "2026-12-01T00:00:00.000-03:00", "auto-today started_at replaced")
+    assert_eq(m2.payload[1].finished_at, "2026-12-05T00:00:00.000-03:00", "auto-today finished_at replaced")
+
+    -- Historical entry NOT overwritten when overwrite_existing=false
+    local m3 = Sync.mergeReadingDates(
+        { { id = "d_old", started_at = "2025-05-01T00:00:00.000-03:00", finished_at = "2025-05-10T00:00:00.000-03:00" } },
+        { started_at = "2026-12-01" },
+        { today = "2026-12-25", overwrite_existing = false }
+    )
+    assert_eq(m3.changed, false, "historical entry untouched when overwrite_existing=false")
+
+    -- Reread mode appends 2nd entry without removing 1st
+    local m4 = Sync.mergeReadingDates(
+        { { id = "d_1", started_at = "2025-01-01T00:00:00.000-03:00", finished_at = "2025-01-15T00:00:00.000-03:00" } },
+        { started_at = "2026-12-01", finished_at = "2026-12-25" },
+        { mode = "reread", today = "2026-12-25" }
+    )
+    assert_eq(#m4.payload, 2, "reread appends second entry")
+    assert_eq(m4.payload[1].id, "d_1", "reread keeps first read intact")
+    assert_eq(m4.payload[2].id, nil, "reread new entry has no id")
+
+    -- Unchanged detection & invalid order
+    local m5 = Sync.mergeReadingDates(
+        { { id = "d1", started_at = "2026-12-01T00:00:00.000-03:00", finished_at = "2026-12-05T00:00:00.000-03:00" } },
+        { started_at = "2026-12-01", finished_at = "2026-12-05" },
+        { today = "2026-12-25", overwrite_existing = true }
+    )
+    assert_eq(m5.changed, false, "identical dates report changed=false")
+    local m6 = Sync.mergeReadingDates({}, { started_at = "2026-12-10", finished_at = "2026-12-05" }, {})
+    assert_eq(m6.err, "invalid_order", "finished < started rejected")
+
+    -- 6. Sync:syncFinishedBook never posts history, orders outbox status -> reading_dates
+    local op_log = {}
+    local f_settings = makeMemSettings()
+    f_settings:setLink("dg_fin", { edition_id = 300, title = "Duna", pages = 500, status = "reading" })
+    local f_api = {
+        remote_dates = { { id = "r1", started_at = "2026-12-25T00:00:00.000-03:00", finished_at = "2026-12-25T00:00:00.000-03:00" } },
+        postHistory = function()
+            op_log[#op_log + 1] = "POST_HISTORY"
+            error("syncFinishedBook must NOT call postHistory")
+        end,
+        setBookStatus = function(_self, eid, st)
+            op_log[#op_log + 1] = "STATUS:" .. tostring(eid) .. ":" .. tostring(st)
+            return { ok = true }, 200
+        end,
+        getReadingDates = function(_self, eid)
+            op_log[#op_log + 1] = "GET_DATES:" .. tostring(eid)
+            return { items = { { id = "r1", started_at = "2026-12-25T00:00:00.000-03:00", finished_at = "2026-12-25T00:00:00.000-03:00" } } }, 200
+        end,
+        setReadingDates = function(_self, eid, dates)
+            op_log[#op_log + 1] = "PUT_DATES:" .. tostring(eid) .. ":" .. dates[1].started_at .. ":" .. dates[1].finished_at
+            return { ok = true }, 200
+        end,
+        setBookRating = function(_self, eid, r)
+            op_log[#op_log + 1] = "RATING:" .. tostring(eid) .. ":" .. tostring(r)
+            return { ok = true }, 200
+        end,
+    }
+    local f_sync = Sync:new(f_api, f_settings, function() return 1000 end, function() return "2026-12-25" end)
+    local f_res = f_sync:syncFinishedBook("dg_fin", {
+        started_at = "2026-12-01",
+        finished_at = "2026-12-05",
+        rating = 5,
+    })
+    assert_eq(f_res.state, "sent", "syncFinishedBook succeeds")
+    assert_eq(table.concat(op_log, "|"),
+        "STATUS:300:read|GET_DATES:300|PUT_DATES:300:2026-12-01T00:00:00.000-03:00:2026-12-05T00:00:00.000-03:00|RATING:300:5",
+        "syncFinishedBook calls status -> get/put reading-dates -> rating without postHistory")
+
+    -- Offline outbox ordering: status stays BEFORE reading_dates even when queued later
+    local q_settings = makeMemSettings()
+    q_settings:setLink("dg_q", { edition_id = 400, title = "1984", pages = 300, status = "reading" })
+    local q_sync = Sync:new(f_api, q_settings, function() return 1000 end, function() return "2026-12-25" end)
+    q_sync:syncReadingDates("dg_q", { started_at = "2026-12-01", finished_at = "2026-12-05" }, { offline = true })
+    q_sync:setStatus("dg_q", "read", { offline = true })
+    assert_eq(q_settings:outbox()[1].type, "status", "status placed before reading_dates in outbox")
+    assert_eq(q_settings:outbox()[2].type, "reading_dates", "reading_dates kept after status in outbox")
+    op_log = {}
+    local q_flush = q_sync:flushOutbox()
+    assert_eq(q_flush.sent, 2, "flushOutbox sends status and reading_dates")
+    assert_eq(op_log[1], "STATUS:400:read", "flushOutbox executes status first")
+    assert_eq(op_log[2], "GET_DATES:400", "flushOutbox executes reading_dates second")
+
+    -- 7. pushProgress auto-skip finished & anti-regression & rereading reset
+    local p_settings = makeMemSettings()
+    p_settings:setLink("dg_p", { edition_id = 500, title = "Livro", pages = 200, status = "read", last_progress_type = "pages", last_progress_value = 200 })
+    local p_api = {
+        postHistory = function() return { ok = true }, 200 end,
+        setBookStatus = function() return { ok = true }, 200 end,
+        getBookHistory = function() return { items = {} }, 200 end,
+    }
+    local p_sync = Sync:new(p_api, p_settings, function() return 1000 end, function() return "2026-12-25" end)
+    local sk = p_sync:pushProgress("dg_p", 0.5, { auto = true })
+    assert_eq(sk.state, "skipped_finished", "auto pushProgress skips read book")
+
+    p_settings:setLink("dg_reg", { edition_id = 501, title = "Livro 2", pages = 200, status = "reading", last_progress_type = "pages", last_progress_value = 120, remote_progress_pct = 0.60 })
+    local reg = p_sync:pushProgress("dg_reg", 0.25)
+    assert_eq(reg.state, "regressed", "pushProgress blocks regression below local/remote progress")
+    local reg_ok = p_sync:pushProgress("dg_reg", 0.25, { allow_regression = true })
+    assert_eq(reg_ok.state, "sent", "pushProgress allows regression when explicitly confirmed")
+
+    p_sync:setStatus("dg_reg", "rereading")
+    local rr_link = p_settings:getLink("dg_reg")
+    assert_eq(rr_link.last_progress_value, nil, "rereading resets last_progress_value")
+    assert_eq(rr_link.remote_progress_pct, nil, "rereading resets remote_progress_pct")
+    assert_eq(rr_link.synced_finished, nil, "rereading clears synced_finished")
+    assert_eq(rr_link.reread_since, "2026-12-25", "rereading records reread_since")
+
+    -- 8. main.lua integration: linkBook finished prompt, settings parity, BookDetail & Queue rendering
+    local Skoob = require("main")
+    local SkoobHub = require("skoob_hub")
+    local shown_widgets = {}
+    local orig_show = package.loaded["ui/uimanager"].show
+    package.loaded["ui/uimanager"].show = function(_self, w) shown_widgets[#shown_widgets + 1] = w end
+
+    local m_settings = makeMemSettings()
+    m_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+    m_settings:setMetadataSyncMode("never")
+    local stub = setmetatable({
+        settings = m_settings,
+        digest = "md5_fin",
+        ui = {
+            document = { file = "/books/done.epub" },
+            doc_settings = {
+                readSetting = function(_self, k)
+                    if k == "summary" then
+                        return { status = "complete", modified = "2026-12-05", rating = 4 }
+                    end
+                    return nil
+                end,
+            },
+        },
+        covers = { cachedPath = function() return nil end, download = function() return nil end },
+        api = {
+            getBookOptions = function() return { pages = 300, status = "reading", rating = 0 } end,
+            getBookHistory = function() return { items = { { history = { progress = 30 } } } } end,
+            getReadingDates = function() return { items = {} } end,
+            setReadingDates = function() return { ok = true }, 200 end,
+            setBookStatus = function() return { ok = true }, 200 end,
+            setBookRating = function() return { ok = true }, 200 end,
+            postHistory = function() return { ok = true }, 200 end,
+        },
+        isOnline = function() return true end,
+        scheduleIntervalSync = function() end,
+        scheduleCoverDownload = function() end,
+        cancelTask = function() return nil end,
+        notify = function() end,
+    }, { __index = Skoob })
+    stub.sync = Sync:new(stub.api, m_settings, function() return 1000 end, function() return "2026-12-25" end)
+
+    shown_widgets = {}
+    stub:linkBook({ edition_id = 700, title = "Livro Pronto", pages = 300, status = "reading" })
+    local found_fin_sheet = false
+    for _i, w in ipairs(shown_widgets) do
+        if type(w.actions) == "table" then
+            for _j, act in ipairs(w.actions) do
+                if act.id == "sync_read" then found_fin_sheet = true end
+            end
+        end
+    end
+    assert_eq(found_fin_sheet, true, "linkBook prompts finished book sync when KOReader status is complete")
+
+    -- Settings parity: both buildSettingsRows and settingsMenuItem have sync_reading_dates and sync_koreader_status
+    local rows = stub:buildSettingsRows()
+    local has_row_dates, has_row_status = false, false
+    for _i, r in ipairs(rows) do
+        if r.key == "sync_reading_dates" then has_row_dates = true end
+        if r.key == "sync_koreader_status" then has_row_status = true end
+    end
+    assert_eq(has_row_dates, true, "buildSettingsRows includes sync_reading_dates")
+    assert_eq(has_row_status, true, "buildSettingsRows includes sync_koreader_status")
+
+    local menu_sub = stub:settingsMenuItem().sub_item_table
+    local has_menu_dates, has_menu_status = false, false
+    for _i, item in ipairs(menu_sub) do
+        if item.text == "Sincronizar datas de leitura" then has_menu_dates = true end
+        if item.text == "Sincronizar status e nota do KOReader" then has_menu_status = true end
+    end
+    assert_eq(has_menu_dates, true, "settingsMenuItem includes sync_reading_dates")
+    assert_eq(has_menu_status, true, "settingsMenuItem includes sync_koreader_status")
+
+    -- syncKoreaderSummaryIfChanged detects native status/rating changes and respects toggle off
+    local sr_link = m_settings:getLink("md5_fin")
+    sr_link.last_koreader_status = "reading"
+    sr_link.last_koreader_rating = nil
+    m_settings:setLink("md5_fin", sr_link)
+    local sr = stub:syncKoreaderSummaryIfChanged({})
+    assert_eq(sr ~= nil and sr.synced_finished == true, true, "syncKoreaderSummaryIfChanged syncs complete book")
+    assert_eq(m_settings:getLink("md5_fin").status, "read", "syncKoreaderSummaryIfChanged updated status to read")
+    assert_eq(m_settings:getLink("md5_fin").rating, 4, "syncKoreaderSummaryIfChanged synced rating=4")
+    m_settings:set("sync_koreader_status", false)
+    assert_eq(stub:syncKoreaderSummaryIfChanged({}), nil, "syncKoreaderSummaryIfChanged respects toggle off")
+
+    package.loaded["ui/uimanager"].show = orig_show
+
+    -- BookDetail renders reading dates row & hitbox detail:dates, and popPage restores on_detail_dates
+    local d_bb = makeFakeBB()
+    local dates_tapped = 0
+    local d_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 700, title = "Livro Pronto" },
+                    details = { edition_id = 700, title = "Livro Pronto" },
+                    reading_dates = { { id = "1", started_at = "2026-12-01", finished_at = "2026-12-05" } },
+                    history = {},
+                },
+                callbacks = {
+                    on_detail_dates = function() dates_tapped = dates_tapped + 1 end,
+                },
+            },
+        },
+    })
+    d_hub:init()
+    d_hub:paintTo(d_bb, 0, 0)
+    local found_dates_hit = false
+    for _i, hb in ipairs(d_hub.hitboxes or {}) do
+        if hb.id == "detail:dates" then
+            found_dates_hit = true
+            hb.callback()
+        end
+    end
+    assert_eq(found_dates_hit, true, "BookDetail registers detail:dates hitbox")
+    assert_eq(dates_tapped, 1, "detail:dates invokes on_detail_dates")
+    local d_texts = {}
+    for _i, op in ipairs(d_bb._ops) do
+        if op.op == "text" and op.text ~= nil then d_texts[#d_texts + 1] = tostring(op.text) end
+    end
+    assert_eq(table.concat(d_texts, "\n"):find("01/12/2026 – 05/12/2026", 1, true) ~= nil, true, "BookDetail renders formatted reading dates")
+
+    -- Queue renders reading_dates entry
+    local q_bb = makeFakeBB()
+    local q_hub = SkoobHub:new({
+        connected = true,
+        active_tab = "queue",
+        outbox = { { type = "reading_dates", title = "1984", started_at = "2026-12-01", finished_at = "2026-12-05" } },
+        pending_count = 1,
+    })
+    q_hub:init()
+    q_hub:paintTo(q_bb, 0, 0)
+    local q_texts = {}
+    for _i, op in ipairs(q_bb._ops) do
+        if op.op == "text" and op.text ~= nil then q_texts[#q_texts + 1] = tostring(op.text) end
+    end
+    assert_eq(table.concat(q_texts, "\n"):find("01/12/2026 – 05/12/2026", 1, true) ~= nil, true, "Queue renders reading_dates entry")
+
+    -- Dialogs.withLoading forwards 4 return values including nil in the middle
+    local Dialogs = require("skoob_dialogs")
+    local w1, w2, w3, w4 = Dialogs.withLoading("Test…", function()
+        return "a", nil, "c", { { started_at = "2026-12-01" } }
+    end)
+    assert_eq(w1, "a", "withLoading forwards 1st value")
+    assert_eq(w2, nil, "withLoading forwards nil 2nd value")
+    assert_eq(w3, "c", "withLoading forwards 3rd value")
+    assert_eq(type(w4) == "table" and w4[1].started_at == "2026-12-01", true, "withLoading forwards 4th value")
 end)()
 
 print("ALL SKOOB TESTS PASSED")
