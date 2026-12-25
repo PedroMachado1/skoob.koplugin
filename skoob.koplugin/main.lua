@@ -15,6 +15,7 @@ local Dialogs = require("skoob_dialogs")
 local I18n = require("skoob_i18n")
 local LinkLogin = require("skoob_link_login")
 local Metadata = require("skoob_metadata")
+local Quotes = require("skoob_quotes")
 local Settings = require("skoob_settings")
 local SkoobHub = require("skoob_hub")
 local SkoobPopup = require("skoob_popup")
@@ -135,7 +136,62 @@ function Skoob:init()
     end
 
     self:onDispatcherRegisterActions()
+    self:registerHighlightAction()
     self.ui.menu:registerToMainMenu(self)
+end
+
+function Skoob:registerHighlightAction()
+    if self.ui == nil or self.ui.highlight == nil or type(self.ui.highlight.addToHighlightDialog) ~= "function" then
+        return
+    end
+    self.ui.highlight:addToHighlightDialog("12_skoob_quote", function(this, index)
+        return {
+            text = _("Quote on Skoob"),
+            show_in_highlight_dialog_func = function()
+                return self.settings:isConnected() and self:currentLink() ~= nil
+            end,
+            callback = function()
+                local ann = (index and this.ui and this.ui.annotation and this.ui.annotation.annotations)
+                    and this.ui.annotation.annotations[index] or nil
+                local sel = this.selected_text or {}
+                local raw_text = (ann and ann.text) or sel.text or ""
+                local ok_u, util = pcall(require, "util")
+                if ok_u and util and type(util.cleanupSelectedText) == "function" then
+                    raw_text = util.cleanupSelectedText(raw_text)
+                end
+                local link = self:currentLink()
+                local pageno = (ann and (ann.pageno or ann.page)) or sel.pageno or sel.page
+                local item = {
+                    text = raw_text,
+                    note = ann and ann.note or "",
+                    color = (ann and ann.color) or (this and this._fallback_color) or nil,
+                    pageno = tonumber(pageno),
+                    chapter = (ann and ann.chapter) or sel.chapter,
+                }
+                local norm = Quotes.normalizeAnnotation(item, self.settings:defaultQuoteColor())
+                if type(this.onClose) == "function" then
+                    this:onClose()
+                end
+                if not link or not norm then
+                    self:notify(_("Could not read selected text."), 3)
+                    return
+                end
+                local include_loc = self.settings:isEnabled("quote_include_location", false)
+                local qmap = type(link.quote_map) == "table" and link.quote_map or {}
+                local existing = qmap[norm.key]
+                self:showQuoteEditorDialog({
+                    edition_id = link.edition_id,
+                    book_title = link.title,
+                    digest = self.digest,
+                    feed_id = (type(existing) == "table" and existing.skipped ~= true) and existing.feed_id or nil,
+                    quote_key = norm.key,
+                    title = norm.text,
+                    description = Quotes.buildDescription(norm.note, norm, include_loc),
+                    color = norm.color,
+                })
+            end,
+        }
+    end)
 end
 
 function Skoob:onDispatcherRegisterActions()
@@ -944,6 +1000,44 @@ function Skoob:buildSettingsRows(on_change)
             value_bool = self.settings:isEnabled("sync_koreader_status", true),
             on_tap = function()
                 self.settings:toggle("sync_koreader_status", true)
+                if on_change then on_change() end
+            end,
+        },
+        {
+            key = "auto_sync_quotes",
+            kind = "toggle",
+            label = _("Auto-send highlights as quotes"),
+            value_bool = self.settings:isEnabled("auto_sync_quotes", false),
+            on_tap = function()
+                self.settings:toggle("auto_sync_quotes", false)
+                if on_change then on_change() end
+            end,
+        },
+        {
+            key = "quote_include_location",
+            kind = "toggle",
+            label = _("Include page/chapter in quotes"),
+            value_bool = self.settings:isEnabled("quote_include_location", false),
+            on_tap = function()
+                self.settings:toggle("quote_include_location", false)
+                if on_change then on_change() end
+            end,
+        },
+        {
+            key = "default_quote_color",
+            kind = "choice",
+            label = _("Default quote color"),
+            value_label = Quotes.colorLabel(self.settings:defaultQuoteColor()),
+            on_tap = function()
+                local cur = self.settings:defaultQuoteColor()
+                local next_hex = Quotes.COLORS[1].hex
+                for i, c in ipairs(Quotes.COLORS) do
+                    if c.hex:upper() == cur:upper() then
+                        next_hex = Quotes.COLORS[(i % #Quotes.COLORS) + 1].hex
+                        break
+                    end
+                end
+                self.settings:setDefaultQuoteColor(next_hex)
                 if on_change then on_change() end
             end,
         },
@@ -1799,6 +1893,10 @@ function Skoob:syncCurrentBook(opts)
                 })
             end
         end
+    end
+
+    if not opts.leaving and self.settings:isEnabled("auto_sync_quotes", false) then
+        self:autoSyncQuotesIfEnabled(self.digest, { silent = opts.silent, online = online })
     end
 
     if opts.silent then
@@ -2722,6 +2820,17 @@ function Skoob:showBookDetail(book, opts)
         end
     end
 
+    local local_highlights_count = 0
+    if meta_digest ~= nil then
+        local hl_list = Quotes.extractLocalHighlights({
+            ui = is_linked and self.ui or nil,
+            doc_settings = is_linked and (self.ui and self.ui.doc_settings) or nil,
+            doc_path = (not is_linked) and meta_doc_path or nil,
+            default_color = self.settings:defaultQuoteColor(),
+        })
+        local_highlights_count = #hl_list
+    end
+
     local merged_status = (options and options.status) or book.status or (is_linked and cur_link.status)
     local merged_rating = (options and options.rating) or (is_linked and cur_link.rating) or book.rating
     local detail_data = {
@@ -2732,6 +2841,7 @@ function Skoob:showBookDetail(book, opts)
         rating = merged_rating,
         history = history_items,
         reading_dates = reading_dates,
+        local_highlights_count = local_highlights_count,
         cover_path = cover_path,
         cover_image = cover_image,
         progress_pct = progress_pct,
@@ -2817,6 +2927,15 @@ function Skoob:showBookDetail(book, opts)
                     end
                     refreshTarget()
                 end)
+            end,
+            on_detail_quotes = function(target_book)
+                self:showQuotesPage({
+                    edition_id = edition_id,
+                    title = (details and details.title) or (target_book and target_book.title) or book.title,
+                    is_linked = detail_data.is_linked,
+                    digest = meta_digest,
+                    doc_path = meta_doc_path,
+                })
             end,
             on_detail_download = function(target_book)
                 self:downloadBookViaZlibrary(target_book or book, details)
@@ -3383,6 +3502,482 @@ function Skoob:showReadingDatesDialog(target, after_fn)
     openEditor({ mode = default_mode, index = default_index, prefill = default_prefill })
 end
 
+function Skoob:sendHighlightAsQuote(digest, edition_id, item, opts)
+    opts = opts or {}
+    local include_loc = self.settings:isEnabled("quote_include_location", false)
+    local color = Quotes.mapColor(item.raw_color or item.color, self.settings:defaultQuoteColor())
+    local description = Quotes.buildDescription(item.note, item, include_loc)
+    return self.sync:createQuote(digest, edition_id, {
+        key = item.key,
+        title = item.text,
+        description = description,
+        color = color,
+    }, {
+        book_title = opts.book_title,
+        offline = opts.offline == true,
+        api_options = opts.api_options,
+    })
+end
+
+function Skoob:autoSyncQuotesIfEnabled(digest, opts)
+    opts = opts or {}
+    if not self.settings:isConnected() or not self.settings:isEnabled("auto_sync_quotes", false) then
+        return { state = "disabled" }
+    end
+    local link = digest and self.settings:getLink(digest) or nil
+    if link == nil or link.edition_id == nil then
+        return { state = "unlinked" }
+    end
+    local highlights = Quotes.extractLocalHighlights({
+        ui = (digest == self.digest) and self.ui or nil,
+        doc_settings = (digest == self.digest and self.ui and self.ui.doc_settings) or nil,
+        doc_path = (digest ~= self.digest) and link.doc_path or nil,
+        default_color = self.settings:defaultQuoteColor(),
+    })
+    if #highlights == 0 then
+        return { state = "empty" }
+    end
+
+    local qmap = type(link.quote_map) == "table" and link.quote_map or {}
+    local pending = {}
+    for _i, h in ipairs(highlights) do
+        if qmap[h.key] == nil then
+            pending[#pending + 1] = h
+        end
+    end
+    if #pending == 0 then
+        return { state = "unchanged", sent = 0 }
+    end
+
+    local online = opts.online
+    if online == nil then
+        online = self:isOnline()
+    end
+
+    if link.quotes_backfill_asked ~= true then
+        if self._quote_backfill_prompting then
+            return { state = "prompting" }
+        end
+        self._quote_backfill_prompting = true
+        UIManager:show(ConfirmBox:new({
+            text = T(_("Send %1 existing highlight(s) to Skoob as quotes now?"), tostring(#pending)),
+            ok_text = _("Send all"),
+            cancel_text = _("Only new ones"),
+            ok_callback = function()
+                self._quote_backfill_prompting = nil
+                local cur = self.settings:getLink(digest) or link
+                cur.quotes_backfill_asked = true
+                self.settings:setLink(digest, cur)
+                local sent_n, queued_n = 0, 0
+                for _i, h in ipairs(pending) do
+                    local res = self:sendHighlightAsQuote(digest, cur.edition_id, h, {
+                        book_title = cur.title,
+                        offline = not self:isOnline(),
+                    })
+                    if res.state == "sent" then
+                        sent_n = sent_n + 1
+                    elseif res.state == "queued" then
+                        queued_n = queued_n + 1
+                    end
+                end
+                if sent_n > 0 then
+                    self:notify(T(_("%1 quote(s) sent to Skoob."), tostring(sent_n)), 3)
+                elseif queued_n > 0 then
+                    self:notify(T(_("%1 quote(s) saved to offline queue."), tostring(queued_n)), 3)
+                end
+            end,
+            cancel_callback = function()
+                self._quote_backfill_prompting = nil
+                local cur = self.settings:getLink(digest) or link
+                cur.quotes_backfill_asked = true
+                cur.quote_map = type(cur.quote_map) == "table" and cur.quote_map or {}
+                local ts = os.time()
+                for _i, h in ipairs(pending) do
+                    if cur.quote_map[h.key] == nil then
+                        cur.quote_map[h.key] = { skipped = true, synced_at = ts }
+                    end
+                end
+                self.settings:setLink(digest, cur)
+                self:notify(_("Only new highlights will be sent automatically."), 3)
+            end,
+        }))
+        return { state = "prompted", count = #pending }
+    end
+
+    local sent_n, queued_n = 0, 0
+    for _i, h in ipairs(pending) do
+        local res = self:sendHighlightAsQuote(digest, link.edition_id, h, {
+            book_title = link.title,
+            offline = not online,
+        })
+        if res.state == "sent" then
+            sent_n = sent_n + 1
+        elseif res.state == "queued" then
+            queued_n = queued_n + 1
+        end
+    end
+    return { state = online and "sent" or "queued", sent = sent_n, queued = queued_n }
+end
+
+function Skoob:showQuoteEditorDialog(target, after_fn)
+    if not self.settings:isConnected() then
+        self:notify(_("Connect your Skoob account first."), 3)
+        if after_fn then after_fn({ ok = false }) end
+        return
+    end
+    target = type(target) == "table" and target or {}
+    local edition_id = tonumber(target.edition_id)
+    if not edition_id then
+        self:notify(_("Link this book to a Skoob edition first."), 3)
+        if after_fn then after_fn({ ok = false }) end
+        return
+    end
+    local is_edit = target.feed_id ~= nil and tostring(target.feed_id) ~= ""
+    local digest = target.digest
+    local book_title = target.book_title or ""
+    local selected_color = Quotes.normalizeColor(target.color, self.settings:defaultQuoteColor())
+    local current_title = tostring(target.title or "")
+    local current_desc = tostring(target.description or "")
+
+    local function nextColor(hex)
+        for i, c in ipairs(Quotes.COLORS) do
+            if c.hex:upper() == hex:upper() then
+                return Quotes.COLORS[(i % #Quotes.COLORS) + 1].hex
+            end
+        end
+        return Quotes.COLORS[1].hex
+    end
+
+    local function openDialog()
+        local dialog
+        local primary_row = {
+            {
+                text = _("Cancel"),
+                id = "close",
+                callback = function()
+                    UIManager:close(dialog)
+                end,
+            },
+            {
+                text = is_edit and _("Save") or _("Send"),
+                is_enter_default = true,
+                callback = function()
+                    local fields = dialog:getFields()
+                    local q_title = trim(fields[1] or "")
+                    local q_desc = trim(fields[2] or "")
+                    if q_title == "" then
+                        self:notify(_("Enter the quote text."), 3)
+                        return
+                    end
+                    UIManager:close(dialog)
+                    local online = self:isOnline()
+                    local res
+                    local payload = {
+                        key = target.quote_key or Quotes.hashText(q_title),
+                        title = q_title,
+                        description = q_desc,
+                        color = selected_color,
+                    }
+                    if is_edit then
+                        res = self.sync:updateQuote(digest, edition_id, target.feed_id, payload, {
+                            book_title = book_title,
+                            offline = not online,
+                        })
+                    else
+                        res = self.sync:createQuote(digest, edition_id, payload, {
+                            book_title = book_title,
+                            offline = not online,
+                        })
+                    end
+                    if res.state == "sent" then
+                        self:notify(is_edit and _("Quote updated on Skoob.") or _("Quote posted to Skoob."), 3)
+                        if after_fn then after_fn({ ok = true, state = "sent", feed_id = res.feed_id }) end
+                    elseif res.state == "queued" then
+                        self:notify(_("Quote saved to offline queue."), 3)
+                        if after_fn then after_fn({ ok = true, state = "queued", feed_id = res.feed_id }) end
+                    elseif res.state == "auth_failed" then
+                        self:notify(_("Authentication failed. Please sign in to Skoob again."), 4)
+                        if after_fn then after_fn({ ok = false, state = "auth_failed" }) end
+                    else
+                        self:notify(T(_("Could not save quote (HTTP %1)."), tostring(res.status or "?")), 4)
+                        if after_fn then after_fn({ ok = false, state = res.state }) end
+                    end
+                end,
+            },
+        }
+        local secondary_row = {
+            {
+                text = T(_("Color: %1"), Quotes.colorLabel(selected_color)),
+                callback = function()
+                    local fields = dialog:getFields()
+                    current_title = tostring(fields[1] or "")
+                    current_desc = tostring(fields[2] or "")
+                    selected_color = nextColor(selected_color)
+                    UIManager:close(dialog)
+                    openDialog()
+                end,
+            },
+        }
+        if is_edit then
+            secondary_row[#secondary_row + 1] = {
+                text = _("Delete"),
+                callback = function()
+                    UIManager:close(dialog)
+                    UIManager:show(ConfirmBox:new({
+                        text = _("Delete this quote from Skoob?"),
+                        ok_text = _("Delete"),
+                        cancel_text = _("Cancel"),
+                        ok_callback = function()
+                            local res = self.sync:deleteQuote(digest, edition_id, target.feed_id, target.quote_key, {
+                                book_title = book_title,
+                                quote_text = current_title,
+                                offline = not self:isOnline(),
+                            })
+                            if res.state == "sent" then
+                                self:notify(_("Quote deleted from Skoob."), 3)
+                                if after_fn then after_fn({ ok = true, deleted = true }) end
+                            elseif res.state == "queued" then
+                                self:notify(_("Quote deletion saved to offline queue."), 3)
+                                if after_fn then after_fn({ ok = true, deleted = true, state = "queued" }) end
+                            else
+                                self:notify(_("Could not delete quote."), 4)
+                                if after_fn then after_fn({ ok = false }) end
+                            end
+                        end,
+                    }))
+                end,
+            }
+        end
+
+        dialog = MultiInputDialog:new({
+            title = is_edit and _("Edit quote") or _("New quote on Skoob"),
+            fields = {
+                {
+                    text = current_title,
+                    hint = _("Quote text"),
+                },
+                {
+                    text = current_desc,
+                    hint = _("Comment on the quote (optional)"),
+                },
+            },
+            buttons = { secondary_row, primary_row },
+        })
+        UIManager:show(dialog)
+        dialog:onShowKeyboard()
+    end
+
+    openDialog()
+end
+
+function Skoob:showQuotesPage(target)
+    if not self.settings:isConnected() then
+        self:notify(_("Connect your Skoob account first."), 3)
+        return
+    end
+    target = type(target) == "table" and target or {}
+    local edition_id = tonumber(target.edition_id)
+    if not edition_id then
+        self:notify(_("Link this book to a Skoob edition first."), 3)
+        return
+    end
+    local digest = target.digest
+    local is_linked = target.is_linked == true
+    local doc_path = target.doc_path
+    local book_title = target.title or ""
+    local direct_from_reader = target.direct_from_reader == true
+
+    local page_data = {
+        edition_id = edition_id,
+        book_title = book_title,
+        local_items = {},
+        remote_items = {},
+        offline = not self:isOnline(),
+        tab = target.tab,
+    }
+
+    local function reloadData(show_loading)
+        local link = digest and self.settings:getLink(digest) or nil
+        local raw_local = {}
+        if digest ~= nil then
+            raw_local = Quotes.extractLocalHighlights({
+                ui = (digest == self.digest) and self.ui or nil,
+                doc_settings = (digest == self.digest and self.ui and self.ui.doc_settings) or nil,
+                doc_path = (digest ~= self.digest) and (doc_path or (link and link.doc_path)) or nil,
+                default_color = self.settings:defaultQuoteColor(),
+            })
+        end
+
+        local own_remote = {}
+        if self:isOnline() then
+            page_data.offline = false
+            local function fetch()
+                local resp = self.api:getBookQuotes(edition_id, 1, 50)
+                if resp == nil then
+                    return {}
+                end
+                local all_items = Quotes.extractRemoteQuotes(resp)
+                return Quotes.filterUserQuotes(all_items, self.settings:user())
+            end
+            if show_loading then
+                own_remote = Dialogs.withLoading(_("Loading quotes…"), fetch) or {}
+            else
+                own_remote = fetch()
+            end
+        else
+            page_data.offline = true
+        end
+
+        local qmap = (link and type(link.quote_map) == "table") and link.quote_map or {}
+        page_data.local_items = Quotes.annotateLocalHighlights(raw_local, qmap, own_remote)
+        page_data.remote_items = own_remote
+        if page_data.tab == nil then
+            page_data.tab = #page_data.local_items > 0 and "local" or "remote"
+        end
+        if self.active_hub then
+            local ob = self.settings:outbox()
+            self.active_hub:update({ outbox = ob, pending_count = #ob })
+        end
+    end
+
+    local function afterChange()
+        reloadData(false)
+    end
+
+    page_data.on_refresh = function()
+        reloadData(true)
+    end
+
+    page_data.on_new = function()
+        self:showQuoteEditorDialog({
+            edition_id = edition_id,
+            book_title = book_title,
+            digest = digest,
+            color = self.settings:defaultQuoteColor(),
+        }, afterChange)
+    end
+
+    page_data.on_send_all = function()
+        local pending = {}
+        for _i, item in ipairs(page_data.local_items or {}) do
+            if not item.synced then
+                pending[#pending + 1] = item
+            end
+        end
+        if #pending == 0 then
+            return
+        end
+        UIManager:show(ConfirmBox:new({
+            text = T(_("Send %1 highlight(s) to Skoob as quotes?"), tostring(#pending)),
+            ok_text = _("Send all"),
+            cancel_text = _("Cancel"),
+            ok_callback = function()
+                local sent_n, queued_n = 0, 0
+                local online = self:isOnline()
+                for _i, item in ipairs(pending) do
+                    local res = self:sendHighlightAsQuote(digest, edition_id, item, {
+                        book_title = book_title,
+                        offline = not online,
+                    })
+                    if res.state == "sent" then
+                        sent_n = sent_n + 1
+                    elseif res.state == "queued" then
+                        queued_n = queued_n + 1
+                    end
+                end
+                if sent_n > 0 then
+                    self:notify(T(_("%1 quote(s) sent to Skoob."), tostring(sent_n)), 3)
+                elseif queued_n > 0 then
+                    self:notify(T(_("%1 quote(s) saved to offline queue."), tostring(queued_n)), 3)
+                end
+                afterChange()
+            end,
+        }))
+    end
+
+    page_data.on_local_tap = function(item)
+        local include_loc = self.settings:isEnabled("quote_include_location", false)
+        local is_edit = item.feed_id ~= nil and tostring(item.feed_id) ~= ""
+        self:showQuoteEditorDialog({
+            edition_id = edition_id,
+            book_title = book_title,
+            digest = digest,
+            feed_id = is_edit and item.feed_id or nil,
+            quote_key = item.key,
+            title = item.text,
+            description = (is_edit and item.remote_description ~= nil)
+                and item.remote_description
+                or Quotes.buildDescription(item.note, item, include_loc),
+            color = (is_edit and item.remote_color) or item.color,
+        }, afterChange)
+    end
+
+    page_data.on_remote_tap = function(q)
+        local sheet = Dialogs.ActionsSheet:new({
+            title = _("Quote"),
+            actions = {
+                {
+                    id = "edit",
+                    label = _("Edit quote"),
+                    icon = "comment",
+                    callback = function()
+                        self:showQuoteEditorDialog({
+                            edition_id = edition_id,
+                            book_title = book_title,
+                            digest = digest,
+                            feed_id = q.id,
+                            quote_key = q.key,
+                            title = q.title,
+                            description = q.description,
+                            color = q.color,
+                        }, afterChange)
+                    end,
+                },
+                {
+                    id = "delete",
+                    label = _("Delete quote"),
+                    icon = "close",
+                    callback = function()
+                        UIManager:show(ConfirmBox:new({
+                            text = _("Delete this quote from Skoob?"),
+                            ok_text = _("Delete"),
+                            cancel_text = _("Cancel"),
+                            ok_callback = function()
+                                local res = self.sync:deleteQuote(digest, edition_id, q.id, q.key, {
+                                    book_title = book_title,
+                                    quote_text = q.title,
+                                    offline = not self:isOnline(),
+                                })
+                                if res.state == "sent" then
+                                    self:notify(_("Quote deleted from Skoob."), 3)
+                                elseif res.state == "queued" then
+                                    self:notify(_("Quote deletion saved to offline queue."), 3)
+                                else
+                                    self:notify(_("Could not delete quote."), 4)
+                                end
+                                afterChange()
+                            end,
+                        }))
+                    end,
+                },
+            },
+        })
+        UIManager:show(sheet)
+    end
+
+    reloadData(true)
+
+    if self.active_hub and not direct_from_reader then
+        self.active_hub:pushPage("quotes", page_data)
+    else
+        self:openHub({
+            return_to_reader = direct_from_reader or is_linked,
+            page_stack = { { name = "quotes", data = page_data } },
+            enqueue_covers = false,
+        })
+    end
+end
+
 function Skoob:showStatusDialog(target, after_fn)
     local link = self:currentLink()
     local is_linked = target and target.is_linked or (target == nil and link ~= nil)
@@ -3659,6 +4254,18 @@ function Skoob:buildMenuItems()
                 end,
             }
             items[#items + 1] = {
+                text = _("Quotes"),
+                callback = function()
+                    self:showQuotesPage({
+                        edition_id = link.edition_id,
+                        title = link.title,
+                        is_linked = true,
+                        digest = self.digest,
+                        direct_from_reader = true,
+                    })
+                end,
+            }
+            items[#items + 1] = {
                 text = _("Rate book"),
                 callback = function()
                     self:showRatingDialog()
@@ -3825,6 +4432,42 @@ function Skoob:settingsMenuItem()
                 callback = function()
                     self.settings:toggle("sync_koreader_status", true)
                 end,
+            },
+            {
+                text = _("Auto-send highlights as quotes"),
+                checked_func = function()
+                    return self.settings:isEnabled("auto_sync_quotes", false)
+                end,
+                callback = function()
+                    self.settings:toggle("auto_sync_quotes", false)
+                end,
+            },
+            {
+                text = _("Include page/chapter in quotes"),
+                checked_func = function()
+                    return self.settings:isEnabled("quote_include_location", false)
+                end,
+                callback = function()
+                    self.settings:toggle("quote_include_location", false)
+                end,
+            },
+            {
+                text = _("Default quote color"),
+                sub_item_table = (function()
+                    local items = {}
+                    for _i, c in ipairs(Quotes.COLORS) do
+                        items[#items + 1] = {
+                            text = c.label,
+                            checked_func = function()
+                                return self.settings:defaultQuoteColor() == c.hex:upper()
+                            end,
+                            callback = function()
+                                self.settings:setDefaultQuoteColor(c.hex)
+                            end,
+                        }
+                    end
+                    return items
+                end)(),
             },
             {
                 text = _("Sync interval"),

@@ -580,4 +580,61 @@ function Api:setReadingDates(edition_id, dates, timeout, options)
     }, nil, timeout, opts)
 end
 
+function Api:getBookQuotes(edition_id, page, limit, timeout, options)
+    return self:authedRequest("GET", "v1/book/" .. tostring(edition_id) .. "/quotes", nil, {
+        page = page or 1,
+        limit = limit or 20,
+    }, timeout, options)
+end
+
+function Api:createBookQuote(edition_id, title, description, color, timeout, options)
+    local opts = {}
+    if type(options) == "table" then
+        for k, v in pairs(options) do
+            opts[k] = v
+        end
+    end
+    opts.expect_json = false
+    return self:authedRequest("POST", "v1/book/quotes", {
+        edition_id = tonumber(edition_id),
+        title = tostring(title or ""),
+        description = tostring(description or ""),
+        color = tostring(color or "#0372C6"),
+    }, nil, timeout, opts)
+end
+
+function Api:updateBookQuote(feed_id, edition_id, title, description, color, timeout, options)
+    local opts = {}
+    if type(options) == "table" then
+        for k, v in pairs(options) do
+            opts[k] = v
+        end
+    end
+    opts.expect_json = false
+    return self:authedRequest("PUT", "v1/book/quotes/" .. tostring(feed_id), {
+        edition_id = tonumber(edition_id),
+        title = tostring(title or ""),
+        description = tostring(description or ""),
+        color = tostring(color or "#0372C6"),
+    }, nil, timeout, opts)
+end
+
+function Api:deleteBookQuote(edition_id, feed_id, timeout, options)
+    local opts = {}
+    if type(options) == "table" then
+        for k, v in pairs(options) do
+            opts[k] = v
+        end
+    end
+    opts.expect_json = false
+    return self:authedRequest(
+        "DELETE",
+        "v1/book/" .. tostring(edition_id) .. "/quotes/" .. tostring(feed_id),
+        nil,
+        nil,
+        timeout,
+        opts
+    )
+end
+
 return Api

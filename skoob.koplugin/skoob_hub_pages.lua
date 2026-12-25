@@ -1,5 +1,6 @@
 local Canvas = require("skoob_canvas")
 local I18n = require("skoob_i18n")
+local Quotes = require("skoob_quotes")
 local Scroll = require("skoob_scroll")
 local Stats = require("skoob_stats")
 local Theme = require("skoob_theme")
@@ -851,13 +852,19 @@ function Pages.drawQueue(hub, bb, x, y, w, h, pal, m)
             sub = hub.status_label_fn and hub.status_label_fn(entry.status) or tostring(entry.status)
         elseif kind == "reading_dates" then
             sub = Stats.formatRange(entry.started_at, entry.finished_at) or _("Reading dates")
+        elseif kind == "quote_create" then
+            sub = _("Quote") .. (has_text and (" • " .. entry.text) or "")
+        elseif kind == "quote_update" then
+            sub = _("Edit quote") .. (has_text and (" • " .. entry.text) or "")
+        elseif kind == "quote_delete" then
+            sub = _("Delete quote") .. (has_text and (" • " .. entry.text) or "")
         else
             sub = tostring(entry.value or entry.progress or entry.status or entry.text or "")
         end
         local icon = (kind == "rating" and "star")
             or (kind == "status" and "status")
             or (kind == "reading_dates" and "clock")
-            or ((kind == "comment" or has_text) and "comment")
+            or ((kind == "comment" or kind == "quote_create" or kind == "quote_update" or kind == "quote_delete" or has_text) and "comment")
             or "sync"
         local isz = Theme.s(22)
         Canvas.icon(bb, icon, x + pad, ry + math.floor((row_h - isz) / 2), isz, { pal = pal })
@@ -926,6 +933,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         or (data.can_link and hub.on_detail_link)
     local meta_row_exists = data.can_manage_metadata == true and (hub.on_detail_apply_metadata ~= nil or (data.metadata_applied and hub.on_detail_restore_metadata ~= nil))
     local dates_row_exists = hub.on_detail_dates ~= nil
+    local quotes_row_exists = hub.on_detail_quotes ~= nil
     local dates_label = nil
     if dates_row_exists then
         local rdates = type(data.reading_dates) == "table" and data.reading_dates or {}
@@ -975,6 +983,7 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     if primary_exists then total_h = total_h + Theme.s(46) + m.gap_md end
     if meta_row_exists then total_h = total_h + Theme.s(40) + m.gap_md end
     if dates_row_exists then total_h = total_h + Theme.s(40) + m.gap_md end
+    if quotes_row_exists then total_h = total_h + Theme.s(40) + m.gap_md end
     if community then total_h = total_h + rating_card_h + m.gap_md end
     if #syn_lines > 0 then
         total_h = total_h + Theme.s(28) + (#syn_lines * syn_line_h) + (is_long and Theme.s(36) or 0) + m.gap_md
@@ -1183,6 +1192,26 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
         cy = cy + dh + m.gap_md
     end
 
+    if quotes_row_exists then
+        local qh = Theme.s(40)
+        if cy + qh > y and cy < y + h then
+            local q_count = tonumber(data.local_highlights_count)
+            local q_label = (q_count and q_count > 0)
+                and T(_("Quotes (%1)"), tostring(q_count))
+                or _("Quotes")
+            Canvas.pill(bb, px, cy, inner_w, qh, q_label, {
+                active = false,
+                pal = pal,
+                icon = "comment",
+                face = Theme.face("small"),
+            })
+            Canvas.hit(hub, px, cy, inner_w, qh, function()
+                hub.on_detail_quotes(details.edition_id and details or book)
+            end, "detail:quotes")
+        end
+        cy = cy + qh + m.gap_md
+    end
+
     if community then
         if cy + rating_card_h > y and cy < y + h then
             Canvas.box(bb, px, cy, inner_w, rating_card_h, {
@@ -1305,6 +1334,176 @@ function Pages.drawBookDetail(hub, bb, data, x, y, w, h, pal, m)
     end
 
     Scroll.drawScrollbar(hub, bb, info.max_scroll, cur_scroll, pal)
+end
+
+function Pages.drawQuotes(hub, bb, data, x, y, w, h, pal, m)
+    data = data or {}
+    local pad = m.pad
+    local inner_w = w - pad * 2 - Theme.s(12)
+    local px = x + pad
+    local local_items = type(data.local_items) == "table" and data.local_items or {}
+    local remote_items = type(data.remote_items) == "table" and data.remote_items or {}
+    local active_tab = data.tab or (#local_items > 0 and "local" or "remote")
+    data.tab = active_tab
+
+    local top_y = y + m.gap_sm
+    local pill_h = Theme.s(38)
+    local gap = m.gap_xs
+    local tab_w = math.floor((inner_w - gap) / 2)
+
+    local local_lbl = T(_("Highlights (%1)"), tostring(#local_items))
+    local remote_lbl = T(_("Skoob (%1)"), tostring(#remote_items))
+    Canvas.pill(bb, px, top_y, tab_w, pill_h, local_lbl, {
+        active = active_tab == "local",
+        pal = pal,
+        face = Theme.face("small"),
+    })
+    Canvas.hit(hub, px, top_y, tab_w, pill_h, function()
+        data.tab = "local"
+        hub:setScroll(hub:scrollKey(), 0)
+        hub:refresh()
+    end, "quotes:tab_local")
+
+    Canvas.pill(bb, px + tab_w + gap, top_y, inner_w - tab_w - gap, pill_h, remote_lbl, {
+        active = active_tab == "remote",
+        pal = pal,
+        face = Theme.face("small"),
+    })
+    Canvas.hit(hub, px + tab_w + gap, top_y, inner_w - tab_w - gap, pill_h, function()
+        data.tab = "remote"
+        hub:setScroll(hub:scrollKey(), 0)
+        hub:refresh()
+    end, "quotes:tab_remote")
+
+    top_y = top_y + pill_h + m.gap_sm
+
+    local pending_count = 0
+    for _i, item in ipairs(local_items) do
+        if not item.synced then
+            pending_count = pending_count + 1
+        end
+    end
+
+    local btn_h = Theme.s(40)
+    if active_tab == "local" and pending_count > 0 and data.on_send_all then
+        local bw = math.floor((inner_w - gap) / 2)
+        Canvas.pill(bb, px, top_y, bw, btn_h, T(_("Send pending (%1)"), tostring(pending_count)), {
+            active = true,
+            pal = pal,
+            icon = "sync",
+            face = Theme.face("tiny"),
+        })
+        Canvas.hit(hub, px, top_y, bw, btn_h, function()
+            data.on_send_all()
+        end, "quotes:send_all")
+        Canvas.pill(bb, px + bw + gap, top_y, inner_w - bw - gap, btn_h, _("+ New quote"), {
+            active = false,
+            pal = pal,
+            face = Theme.face("tiny"),
+        })
+        Canvas.hit(hub, px + bw + gap, top_y, inner_w - bw - gap, btn_h, function()
+            if data.on_new then data.on_new() end
+        end, "quotes:new")
+    else
+        local bw = math.floor((inner_w - gap) / 2)
+        Canvas.pill(bb, px, top_y, bw, btn_h, _("+ New quote"), {
+            active = false,
+            pal = pal,
+            face = Theme.face("small"),
+        })
+        Canvas.hit(hub, px, top_y, bw, btn_h, function()
+            if data.on_new then data.on_new() end
+        end, "quotes:new")
+        Canvas.pill(bb, px + bw + gap, top_y, inner_w - bw - gap, btn_h, _("Refresh"), {
+            active = false,
+            pal = pal,
+            icon = "sync",
+            face = Theme.face("small"),
+        })
+        Canvas.hit(hub, px + bw + gap, top_y, inner_w - bw - gap, btn_h, function()
+            if data.on_refresh then data.on_refresh() end
+        end, "quotes:refresh")
+    end
+    top_y = top_y + btn_h + m.gap_sm
+
+    local items = active_tab == "local" and local_items or remote_items
+    local list_h = math.max(Theme.s(80), y + h - top_y)
+    local skey = hub:scrollKey()
+
+    if #items == 0 then
+        local empty_msg = active_tab == "local"
+            and _("No local highlights found for this book.")
+            or (data.offline
+                and _("Offline. Connect to load your quotes from Skoob.")
+                or _("You have not posted any quotes for this book yet."))
+        Canvas.centerText(bb, empty_msg, px, top_y + Theme.s(20), inner_w, Theme.s(64), Theme.face("small"), pal.muted)
+        hub.max_scroll = 0
+        hub:setScroll(skey, 0)
+        return
+    end
+
+    local card_h = Theme.s(112)
+    local card_gap = m.gap_sm
+    local max_scroll, snapped_scroll = Scroll.list(hub, bb, items, px, top_y, inner_w, list_h, hub:getScroll(skey), card_h, card_gap, function(entry, ry, _scrollable, idx, _count)
+        Canvas.box(bb, px, ry, inner_w, card_h, {
+            background = pal.bg,
+            border_color = pal.border,
+            border_size = 1,
+            radius = m.radius,
+        })
+        local tx = px + m.gap_sm
+        local tw = inner_w - m.gap_sm * 2
+        if active_tab == "local" then
+            local status_txt = entry.pending and _("Queued") or (entry.synced and _("Synced") or _("Send"))
+            local st_w = Canvas.pillWidth(status_txt, { face = Theme.face("tiny"), bold = true })
+            local quote_txt = "“" .. tostring(entry.text or "") .. "”"
+            Canvas.textBox(bb, quote_txt, tx, ry + Theme.s(8), tw, 2, Theme.s(20), Theme.face("small"), pal.ink)
+
+            local meta_parts = {}
+            local loc = Quotes.formatLocation(entry)
+            if loc then meta_parts[#meta_parts + 1] = loc end
+            meta_parts[#meta_parts + 1] = Quotes.colorLabel(entry.color)
+            local meta_str = table.concat(meta_parts, " • ")
+            Canvas.vcenterText(bb, meta_str, tx, ry + Theme.s(52), math.max(Theme.s(60), tw - st_w - m.gap_xs), Theme.s(20), Theme.face("tiny"), pal.muted)
+
+            if entry.note and entry.note ~= "" then
+                Canvas.vcenterText(bb, entry.note, tx, ry + Theme.s(76), math.max(Theme.s(60), tw - st_w - m.gap_xs), Theme.s(22), Theme.face("tiny"), pal.ink)
+            end
+
+            Canvas.pill(bb, px + inner_w - m.gap_sm - st_w, ry + card_h - Theme.s(34), st_w, Theme.s(26), status_txt, {
+                active = not entry.synced,
+                pal = pal,
+                face = Theme.face("tiny"),
+                radius = Theme.s(13),
+            })
+            Canvas.hit(hub, px, ry, inner_w, card_h, function()
+                if data.on_local_tap then data.on_local_tap(entry) end
+            end, "quotes:local:" .. tostring(idx))
+        else
+            local quote_txt = "“" .. tostring(entry.title or "") .. "”"
+            Canvas.textBox(bb, quote_txt, tx, ry + Theme.s(8), tw, 2, Theme.s(20), Theme.face("small"), pal.ink)
+
+            local desc = type(entry.description) == "string" and entry.description or ""
+            if desc ~= "" then
+                Canvas.textBox(bb, desc, tx, ry + Theme.s(52), tw, 2, Theme.s(18), Theme.face("tiny"), pal.muted)
+            end
+
+            local meta_parts = { Quotes.colorLabel(entry.color) }
+            if entry.time_since_posted and entry.time_since_posted ~= "" then
+                meta_parts[#meta_parts + 1] = entry.time_since_posted
+            end
+            Canvas.vcenterText(bb, table.concat(meta_parts, " • "), tx, ry + card_h - Theme.s(28), tw, Theme.s(20), Theme.face("tiny"), pal.muted)
+
+            Canvas.hit(hub, px, ry, inner_w, card_h, function()
+                if data.on_remote_tap then data.on_remote_tap(entry) end
+            end, "quotes:remote:" .. tostring(idx))
+        end
+    end)
+
+    hub.max_scroll = max_scroll
+    hub:setScroll(skey, snapped_scroll)
+    Scroll.setBounds(hub, x, top_y, w, list_h, hub.scroll_step)
+    Scroll.drawScrollbar(hub, bb, max_scroll, snapped_scroll, pal)
 end
 
 function Pages.drawSettings(hub, bb, data, x, y, w, h, pal, m)

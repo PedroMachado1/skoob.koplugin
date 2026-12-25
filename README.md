@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/versão-2.8.0-black.svg" alt="Versão 2.8.0" />
+  <img src="https://img.shields.io/badge/versão-2.9.0-black.svg" alt="Versão 2.9.0" />
   <img src="https://img.shields.io/badge/plataforma-KOReader-green.svg" alt="KOReader" />
   <img src="https://img.shields.io/badge/licença-MIT-blue.svg" alt="Licença MIT" />
 </p>
@@ -63,6 +63,12 @@
   </p>
 </details>
 
+### 🆕 Novidades da v2.9.0
+
+- **Citações (destaques ↔ Skoob):** envie destaques direto do menu de seleção do KOReader (**Citar no Skoob**) com modal de prévia/edição, cor do card (7 cores do Skoob mapeadas a partir da cor do destaque) e comentário opcional.
+- **Tela de Citações:** gerencie destaques locais e suas citações publicadas (listar, criar, editar, excluir e envio em lote) em Detalhes do Livro e no Menu do leitor, com fila offline completa.
+- **Configurações de citações:** auto-envio opcional (desligado por padrão, perguntando na primeira vez sobre destaques antigos), inclusão opcional de pág./capítulo e cor padrão configurável.
+
 ### 🆕 Novidades da v2.8.0
 
 - **Datas de leitura reais:** extrai início e término direto do `statistics.sqlite3` do KOReader (ignorando reaberturas rápidas) e permite editar datas e releituras em Detalhes, Estante e Menu.
@@ -103,6 +109,12 @@
 - **Profile & Annual Goal:** annual reading goal pace, Pagemeter, daily streak, average rating, yearly ratings/reviews, monthly chart, and top 3 genres.
 - **Built for e-ink:** high-contrast direct `paintTo` UI, smooth scrolling, compact reader popup, `night_mode`, top-edge swipe to open KOReader/ZenOS controls, and optional **Z-Library** integration (`zlibrary.koplugin`).
 - **Dispatcher actions:** `skoob_open_panel`, `skoob_open_shelf`, `skoob_open_profile`, `skoob_sync_now`, `skoob_link_book`, `skoob_set_status` — great for gestures and launchers like ZenOS or SimpleUI.
+
+### 🆕 What's new in v2.9.0
+
+- **Quotes sync (highlights ↔ Skoob):** send highlights straight from KOReader's `HighlightDialog` (**Quote on Skoob**) with a preview/edit dialog, optional comment, and Skoob's 7 card colors mapped from your highlight color.
+- **Quotes page:** manage local highlights and your posted Skoob quotes (list, create, edit, delete, and batch send pending) from Book Details and the Reader Main Menu, with full offline queue support.
+- **Quote settings:** opt-in auto-send for new highlights (off by default, prompting once for existing highlights), optional page/chapter reference, and configurable default card color.
 
 ### 🆕 What's new in v2.8.0
 

@@ -32,6 +32,7 @@ local DETAIL_CALLBACK_KEYS = {
     "on_detail_rate",
     "on_detail_comment",
     "on_detail_dates",
+    "on_detail_quotes",
     "on_detail_download",
     "on_detail_sync",
     "on_detail_open_book",
@@ -106,6 +107,10 @@ function SkoobHub:scrollKey()
         if top.name == "book_detail" then
             local id = (top.data and top.data.book and top.data.book.edition_id) or "0"
             return "detail:" .. tostring(id)
+        end
+        if top.name == "quotes" then
+            local id = (top.data and top.data.edition_id) or "0"
+            return "quotes:" .. tostring(id)
         end
         return "page:" .. tostring(top.name)
     end
@@ -273,6 +278,7 @@ function SkoobHub:headerTitle()
     local top = self:currentPage()
     if top then
         if top.name == "book_detail" then return _("Book Details") end
+        if top.name == "quotes" then return _("Quotes") end
         if top.name == "settings" then return _("Settings") end
         return tostring(top.name)
     end
@@ -526,6 +532,8 @@ function SkoobHub:paintTo(bb, _ox, _oy)
         local body_h = math.max(Theme.s(120), body_bottom - cy)
         if top.name == "book_detail" then
             Pages.drawBookDetail(self, bb, top.data, 0, cy, w, body_h, pal, m)
+        elseif top.name == "quotes" then
+            Pages.drawQuotes(self, bb, top.data, 0, cy, w, body_h, pal, m)
         elseif top.name == "settings" then
             Pages.drawSettings(self, bb, top.data, 0, cy, w, body_h, pal, m)
         end

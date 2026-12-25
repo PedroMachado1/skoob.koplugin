@@ -12,6 +12,17 @@ local DEFAULT_SYNC_INTERVAL_MINUTES = 15
 local DEFAULT_PAGES_BEFORE_PUSH = 20
 local DEFAULT_ZLIBRARY_MODE = "search"
 local DEFAULT_METADATA_SYNC_MODE = "ask"
+local DEFAULT_QUOTE_COLOR = "#0372C6"
+
+local VALID_QUOTE_COLORS = {
+    ["#0372C6"] = true,
+    ["#D19C00"] = true,
+    ["#D9005C"] = true,
+    ["#6430F7"] = true,
+    ["#CC5802"] = true,
+    ["#00825D"] = true,
+    ["#536471"] = true,
+}
 
 local function generateDeviceId()
     math.randomseed(os.time() + math.floor((os.clock() or 0) * 100000))
@@ -217,6 +228,20 @@ function Settings:setMetadataSyncMode(mode)
     end
 end
 
+function Settings:defaultQuoteColor()
+    local color = self:get("default_quote_color", DEFAULT_QUOTE_COLOR)
+    if type(color) == "string" and VALID_QUOTE_COLORS[color:upper()] then
+        return color:upper()
+    end
+    return DEFAULT_QUOTE_COLOR
+end
+
+function Settings:setDefaultQuoteColor(color)
+    if type(color) == "string" and VALID_QUOTE_COLORS[color:upper()] then
+        self:set("default_quote_color", color:upper())
+    end
+end
+
 function Settings:links()
     local links = self:get("links")
     if type(links) ~= "table" then
@@ -296,5 +321,6 @@ Settings.DEFAULT_SYNC_INTERVAL_MINUTES = DEFAULT_SYNC_INTERVAL_MINUTES
 Settings.DEFAULT_PAGES_BEFORE_PUSH = DEFAULT_PAGES_BEFORE_PUSH
 Settings.DEFAULT_ZLIBRARY_MODE = DEFAULT_ZLIBRARY_MODE
 Settings.DEFAULT_METADATA_SYNC_MODE = DEFAULT_METADATA_SYNC_MODE
+Settings.DEFAULT_QUOTE_COLOR = DEFAULT_QUOTE_COLOR
 
 return Settings

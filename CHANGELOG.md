@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.9.0 — 2026-12-25
+
+- **Quotes / Citações sync (`skoob_quotes.lua`, `skoob_api.lua`, `skoob_sync.lua`, `skoob_settings.lua`, `skoob_hub.lua`, `skoob_hub_pages.lua`, `main.lua`):**
+  - Added full Skoob v1 quotes API support: `GET v1/book/{edition_id}/quotes`, `POST v1/book/quotes`, `PUT v1/book/quotes/{feed_id}`, and `DELETE v1/book/{edition_id}/quotes/{id_feed_book_options}`.
+  - Added **Quote on Skoob** button in KOReader's `HighlightDialog` (preview/edit modal with quote text, optional comment, and Skoob's 7 card colors).
+  - Added **Quotes** page in Book Details and Reader Main Menu with **Highlights** (local annotations from open doc or sidecar) and **Skoob** (only the current user's quotes, with Edit/Delete actions and batch send for pending highlights).
+  - Mapped KOReader highlight colors to Skoob's 7 `QuoteColorOptions` with configurable default fallback (`#0372C6` Blue).
+  - Added offline queue support (`quote_create`, `quote_update`, `quote_delete`) with queue deduplication and display on the Queue tab; deleting a local highlight never deletes the remote quote.
+  - Added **Auto-send highlights as quotes** (off by default, with a one-time prompt for existing highlights), **Include page/chapter in quotes** (off by default), and **Default quote color** in both Hub Settings and KOReader Main Menu.
+- **Translations & tests (`l10n/pt_BR.lua`, `tests/test_skoob.lua`):** added PT-BR translations and unit tests covering quote API contract, color mapping, hashing, local extraction, user filtering, offline queue coalescing, Hub Quotes page, and menu parity.
+
 ## 2.8.0 — 2026-12-25
 
 - **Reading dates sync (`skoob_stats.lua`, `skoob_api.lua`, `skoob_sync.lua`, `main.lua`, `skoob_hub.lua`, `skoob_hub_pages.lua`):**

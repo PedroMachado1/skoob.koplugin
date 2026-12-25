@@ -1,3 +1,4 @@
+local Quotes = require("skoob_quotes")
 local Stats = require("skoob_stats")
 
 local Sync = {}
@@ -278,7 +279,54 @@ function Sync:queueOp(op)
     local next_queue = {}
     local deferred_dates = {}
 
-    if op.type == "reading_dates" and (op.mode == "sync" or op.mode == "reread" or op.mode == nil) then
+    if op.type == "quote_delete" then
+        local cancelled_create = false
+        for _i, existing in ipairs(queue) do
+            local same_edition = tostring(existing.edition_id) == tostring(op.edition_id)
+            if same_edition and existing.type == "quote_create" and op.quote_key and existing.quote_key == op.quote_key then
+                cancelled_create = true
+            elseif same_edition and (existing.type == "quote_update" or existing.type == "quote_delete")
+                and op.feed_id ~= nil and tostring(existing.feed_id) == tostring(op.feed_id) then
+                -- superseded by delete
+            else
+                next_queue[#next_queue + 1] = existing
+            end
+        end
+        if not cancelled_create then
+            next_queue[#next_queue + 1] = op
+        end
+    elseif op.type == "quote_update" then
+        local updated_create = false
+        for _i, existing in ipairs(queue) do
+            local same_edition = tostring(existing.edition_id) == tostring(op.edition_id)
+            if same_edition and existing.type == "quote_create" and op.quote_key and existing.quote_key == op.quote_key then
+                existing.quote_title = op.quote_title
+                existing.quote_description = op.quote_description
+                existing.color = op.color
+                existing.text = op.text
+                next_queue[#next_queue + 1] = existing
+                updated_create = true
+            elseif same_edition and existing.type == "quote_update"
+                and op.feed_id ~= nil and tostring(existing.feed_id) == tostring(op.feed_id) then
+                -- replaced by newer update
+            else
+                next_queue[#next_queue + 1] = existing
+            end
+        end
+        if not updated_create then
+            next_queue[#next_queue + 1] = op
+        end
+    elseif op.type == "quote_create" then
+        for _i, existing in ipairs(queue) do
+            local same_edition = tostring(existing.edition_id) == tostring(op.edition_id)
+            if same_edition and existing.type == "quote_create" and op.quote_key and existing.quote_key == op.quote_key then
+                -- replaced by newer create
+            else
+                next_queue[#next_queue + 1] = existing
+            end
+        end
+        next_queue[#next_queue + 1] = op
+    elseif op.type == "reading_dates" and (op.mode == "sync" or op.mode == "reread" or op.mode == nil) then
         local merged_op = {}
         for k, v in pairs(op) do
             merged_op[k] = v
@@ -853,6 +901,251 @@ function Sync:setRating(digest, rating, opts)
     return { state = "rejected", status = status, err = err }
 end
 
+function Sync:recordQuoteSynced(digest, quote_key, feed_id, text, color, pending)
+    if not digest then
+        return
+    end
+    local link = self.settings:getLink(digest)
+    if link == nil then
+        return
+    end
+    local key = quote_key or Quotes.hashText(text)
+    if not key then
+        return
+    end
+    if type(link.quote_map) ~= "table" then
+        link.quote_map = {}
+    end
+    link.quote_map[key] = {
+        feed_id = (feed_id ~= nil and feed_id ~= "") and tostring(feed_id) or nil,
+        color = color,
+        pending = pending == true or nil,
+        synced_at = self.now(),
+    }
+    self.settings:setLink(digest, link)
+end
+
+function Sync:removeQuoteFromMap(digest, quote_key, feed_id)
+    if not digest then
+        return
+    end
+    local link = self.settings:getLink(digest)
+    if link == nil or type(link.quote_map) ~= "table" then
+        return
+    end
+    local changed = false
+    if quote_key and link.quote_map[quote_key] ~= nil then
+        link.quote_map[quote_key] = nil
+        changed = true
+    end
+    if feed_id ~= nil and tostring(feed_id) ~= "" then
+        local fid = tostring(feed_id)
+        for k, entry in pairs(link.quote_map) do
+            if type(entry) == "table" and tostring(entry.feed_id) == fid then
+                link.quote_map[k] = nil
+                changed = true
+            end
+        end
+    end
+    if changed then
+        self.settings:setLink(digest, link)
+    end
+end
+
+function Sync:resolveCreatedQuoteId(resp, edition_id, quote_title, timeout)
+    if type(resp) == "table" then
+        local direct = resp.id or resp.id_feed_book_options or resp.feed_id
+        if direct ~= nil and tostring(direct) ~= "" then
+            return tostring(direct)
+        end
+        if type(resp.message) == "string" and resp.message:match("^%s*{") then
+            local ok_j, json = pcall(require, "json")
+            if ok_j and json and json.decode then
+                local ok_d, decoded = pcall(json.decode, resp.message)
+                if ok_d and type(decoded) == "table" then
+                    local mid = decoded.id or decoded.id_feed_book_options or decoded.feed_id
+                    if mid ~= nil and tostring(mid) ~= "" then
+                        return tostring(mid)
+                    end
+                end
+            end
+        end
+    end
+    if type(self.api.getBookQuotes) ~= "function" then
+        return nil
+    end
+    local list_resp = self.api:getBookQuotes(edition_id, 1, 20, timeout)
+    if list_resp == nil then
+        return nil
+    end
+    local items = Quotes.extractRemoteQuotes(list_resp)
+    local match = Quotes.findMatchingQuote(items, quote_title, self.settings:user())
+    return match and match.id or nil
+end
+
+function Sync:createQuote(digest, edition_id, quote_data, opts)
+    opts = opts or {}
+    if edition_id == nil then
+        return { state = "unlinked" }
+    end
+    if type(self.api.createBookQuote) ~= "function" then
+        return { state = "unsupported" }
+    end
+
+    local title = Quotes.normalizeText(quote_data and quote_data.title)
+    if title == "" then
+        return { state = "invalid", err = "empty_title" }
+    end
+    local description = Quotes.normalizeText(quote_data and quote_data.description)
+    local color = Quotes.normalizeColor(quote_data and quote_data.color, self.settings:defaultQuoteColor())
+    local quote_key = (quote_data and quote_data.key) or Quotes.hashText(title)
+    local link = digest and self.settings:getLink(digest) or nil
+    local op = {
+        type = "quote_create",
+        digest = digest,
+        edition_id = tonumber(edition_id),
+        title = opts.book_title or (link and link.title) or ("#" .. tostring(edition_id)),
+        quote_key = quote_key,
+        quote_title = title,
+        quote_description = description,
+        color = color,
+        text = title,
+        created_at = self.now(),
+    }
+
+    if opts.offline then
+        self:queueOp(op)
+        self:recordQuoteSynced(digest, quote_key, nil, title, color, true)
+        return { state = "queued", quote_key = quote_key, color = color }
+    end
+
+    local data, status, err = self.api:createBookQuote(op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout, opts.api_options)
+    if data ~= nil then
+        local feed_id = nil
+        if not (opts.api_options and opts.api_options.skip_quote_lookup) then
+            feed_id = self:resolveCreatedQuoteId(data, op.edition_id, op.quote_title, opts.timeout)
+        end
+        self:recordQuoteSynced(digest, quote_key, feed_id, op.quote_title, op.color, false)
+        return { state = "sent", feed_id = feed_id, quote_key = quote_key, color = op.color, status = status }
+    end
+
+    if isAuthFailure(status) then
+        self:queueOp(op)
+        self:recordQuoteSynced(digest, quote_key, nil, title, color, true)
+        return { state = "auth_failed", status = status, err = err }
+    end
+
+    if isRetryableFailure(status) then
+        self:queueOp(op)
+        self:recordQuoteSynced(digest, quote_key, nil, title, color, true)
+        return { state = "queued", status = status, err = err, quote_key = quote_key, color = color }
+    end
+
+    return { state = "rejected", status = status, err = err }
+end
+
+function Sync:updateQuote(digest, edition_id, feed_id, quote_data, opts)
+    opts = opts or {}
+    if edition_id == nil or feed_id == nil or tostring(feed_id) == "" then
+        return { state = "invalid", err = "missing_id" }
+    end
+    if type(self.api.updateBookQuote) ~= "function" then
+        return { state = "unsupported" }
+    end
+
+    local title = Quotes.normalizeText(quote_data and quote_data.title)
+    if title == "" then
+        return { state = "invalid", err = "empty_title" }
+    end
+    local description = Quotes.normalizeText(quote_data and quote_data.description)
+    local color = Quotes.normalizeColor(quote_data and quote_data.color, self.settings:defaultQuoteColor())
+    local quote_key = (quote_data and quote_data.key) or Quotes.hashText(title)
+    local link = digest and self.settings:getLink(digest) or nil
+    local op = {
+        type = "quote_update",
+        digest = digest,
+        edition_id = tonumber(edition_id),
+        feed_id = tostring(feed_id),
+        title = opts.book_title or (link and link.title) or ("#" .. tostring(edition_id)),
+        quote_key = quote_key,
+        quote_title = title,
+        quote_description = description,
+        color = color,
+        text = title,
+        created_at = self.now(),
+    }
+
+    if opts.offline then
+        self:queueOp(op)
+        self:recordQuoteSynced(digest, quote_key, op.feed_id, title, color, true)
+        return { state = "queued", feed_id = op.feed_id, quote_key = quote_key, color = color }
+    end
+
+    local data, status, err = self.api:updateBookQuote(op.feed_id, op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout, opts.api_options)
+    if data ~= nil then
+        self:recordQuoteSynced(digest, quote_key, op.feed_id, title, color, false)
+        return { state = "sent", feed_id = op.feed_id, quote_key = quote_key, color = color, status = status }
+    end
+
+    if isAuthFailure(status) then
+        self:queueOp(op)
+        return { state = "auth_failed", status = status, err = err }
+    end
+
+    if isRetryableFailure(status) then
+        self:queueOp(op)
+        return { state = "queued", status = status, err = err, feed_id = op.feed_id }
+    end
+
+    return { state = "rejected", status = status, err = err }
+end
+
+function Sync:deleteQuote(digest, edition_id, feed_id, quote_key, opts)
+    opts = opts or {}
+    if edition_id == nil or feed_id == nil or tostring(feed_id) == "" then
+        return { state = "invalid", err = "missing_id" }
+    end
+    if type(self.api.deleteBookQuote) ~= "function" then
+        return { state = "unsupported" }
+    end
+
+    local link = digest and self.settings:getLink(digest) or nil
+    local op = {
+        type = "quote_delete",
+        digest = digest,
+        edition_id = tonumber(edition_id),
+        feed_id = tostring(feed_id),
+        title = opts.book_title or (link and link.title) or ("#" .. tostring(edition_id)),
+        quote_key = quote_key,
+        text = opts.quote_text,
+        created_at = self.now(),
+    }
+
+    if opts.offline then
+        self:queueOp(op)
+        self:removeQuoteFromMap(digest, quote_key, op.feed_id)
+        return { state = "queued", feed_id = op.feed_id }
+    end
+
+    local data, status, err = self.api:deleteBookQuote(op.edition_id, op.feed_id, opts.timeout, opts.api_options)
+    if data ~= nil or status == 404 then
+        self:removeQuoteFromMap(digest, quote_key, op.feed_id)
+        return { state = "sent", feed_id = op.feed_id, status = status }
+    end
+
+    if isAuthFailure(status) then
+        self:queueOp(op)
+        return { state = "auth_failed", status = status, err = err }
+    end
+
+    if isRetryableFailure(status) then
+        self:queueOp(op)
+        return { state = "queued", status = status, err = err, feed_id = op.feed_id }
+    end
+
+    return { state = "rejected", status = status, err = err }
+end
+
 function Sync:flushOutbox(opts)
     opts = opts or {}
     local queue = self.settings:outbox()
@@ -887,13 +1180,31 @@ function Sync:flushOutbox(opts)
             end
         elseif op.type == "reading_dates" then
             data, status = self:sendReadingDates(op, opts.timeout)
+        elseif op.type == "quote_create" then
+            data, status = self.api:createBookQuote(op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout)
+            if data ~= nil then
+                local feed_id = self:resolveCreatedQuoteId(data, op.edition_id, op.quote_title, opts.timeout)
+                self:recordQuoteSynced(op.digest, op.quote_key, feed_id, op.quote_title, op.color, false)
+            end
+        elseif op.type == "quote_update" then
+            data, status = self.api:updateBookQuote(op.feed_id, op.edition_id, op.quote_title, op.quote_description, op.color, opts.timeout)
+            if data ~= nil then
+                self:recordQuoteSynced(op.digest, op.quote_key, op.feed_id, op.quote_title, op.color, false)
+            end
+        elseif op.type == "quote_delete" then
+            data, status = self.api:deleteBookQuote(op.edition_id, op.feed_id, opts.timeout)
+            if data ~= nil or status == 404 then
+                data = data or {}
+                self:removeQuoteFromMap(op.digest, op.quote_key, op.feed_id)
+            end
         else
             dropped = dropped + 1
             data = true
         end
 
         if data ~= nil then
-            if op.type == "progress" or op.type == "status" or op.type == "rating" or op.type == "reading_dates" then
+            if op.type == "progress" or op.type == "status" or op.type == "rating" or op.type == "reading_dates"
+                or op.type == "quote_create" or op.type == "quote_update" or op.type == "quote_delete" then
                 sent = sent + 1
             end
         elseif isAuthFailure(status) then

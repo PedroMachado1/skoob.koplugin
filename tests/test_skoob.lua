@@ -19,6 +19,12 @@ local function makeJsonStub()
                 }
             elseif str == '{"ok":true}' then
                 return { ok = true }
+            elseif str == '{"items":[{"id":"feed-77","editionId":555,"title":"Frase teste","text":"Nota","color":"#D19C00","user":{"id":"42"}}]}' then
+                return {
+                    items = {
+                        { id = "feed-77", editionId = 555, title = "Frase teste", text = "Nota", color = "#D19C00", user = { id = "42" } },
+                    },
+                }
             end
             error("unexpected json: " .. tostring(str))
         end,
@@ -786,7 +792,7 @@ assert_eq(api_extra_urls[4], "PUT https://prd-api.skoob.com.br/api/v1/book/11756
 
 local meta = dofile("skoob.koplugin/_meta.lua")
 assert_eq(meta.name, nil, "_meta omits deprecated name field")
-assert_eq(meta.version, "2.8.0", "_meta version")
+assert_eq(meta.version, "2.9.0", "_meta version")
 
 local Skoob = require("main")
 local ui_store_data = {}
@@ -3976,6 +3982,215 @@ end)();
     assert_eq(w2, nil, "withLoading forwards nil 2nd value")
     assert_eq(w3, "c", "withLoading forwards 3rd value")
     assert_eq(type(w4) == "table" and w4[1].started_at == "2026-12-01", true, "withLoading forwards 4th value")
+end)();
+
+-- Quotes module, API, Sync offline queue, and Hub UI tests
+(function()
+    local Quotes = require("skoob_quotes")
+    local Api = require("skoob_api")
+    local I18n = require("skoob_i18n")
+    local Settings = require("skoob_settings")
+    local Sync = require("skoob_sync")
+    local SkoobHub = require("skoob_hub")
+    local json = require("json")
+    local _ = I18n._
+    local T = I18n.T
+
+    -- Color mapping
+    assert_eq(Quotes.mapColor("blue"), "#0372C6", "map blue")
+    assert_eq(Quotes.mapColor("cyan"), "#0372C6", "map cyan -> blue")
+    assert_eq(Quotes.mapColor("yellow"), "#D19C00", "map yellow")
+    assert_eq(Quotes.mapColor("red"), "#D9005C", "map red -> pink")
+    assert_eq(Quotes.mapColor("purple"), "#6430F7", "map purple")
+    assert_eq(Quotes.mapColor("orange"), "#CC5802", "map orange")
+    assert_eq(Quotes.mapColor("green"), "#00825D", "map green")
+    assert_eq(Quotes.mapColor("olive"), "#00825D", "map olive -> green")
+    assert_eq(Quotes.mapColor("gray"), "#536471", "map gray -> dark gray")
+    assert_eq(Quotes.mapColor("unknown", "#D19C00"), "#D19C00", "map unknown uses fallback")
+    assert_eq(Quotes.mapColor(nil, nil), "#0372C6", "map nil defaults to blue")
+
+    -- Hash stability & location/description formatting
+    local h1 = Quotes.hashText("  O pequeno   príncipe\n")
+    local h2 = Quotes.hashText("o pequeno príncipe")
+    assert_eq(type(h1) == "string" and #h1 == 8, true, "hashText returns 8-char hex")
+    assert_eq(h1, h2, "hashText normalizes whitespace and case")
+
+    local item = { pageno = 42, chapter = "Cap. 3" }
+    local p42 = T(_("p. %1"), "42")
+    assert_eq(Quotes.formatLocation(item), p42 .. " • Cap. 3", "formatLocation pageno + chapter")
+    assert_eq(Quotes.buildDescription("Boa frase", item, false), "Boa frase", "buildDescription excludes location by default")
+    assert_eq(Quotes.buildDescription("Boa frase", item, true), "Boa frase (" .. p42 .. " • Cap. 3)", "buildDescription appends location")
+    assert_eq(Quotes.buildDescription("", item, true), p42 .. " • Cap. 3", "buildDescription location only")
+
+    -- Local highlight extraction & dedup & sorting
+    local highlights = Quotes.extractLocalHighlights({
+        annotations = {
+            { text = "Segunda", pageno = 20, color = "green", note = "Nota 2" },
+            { text = "", pageno = 5 }, -- bookmark without text
+            { text = "Temp", is_tmp = true, pageno = 1 },
+            { text = "Primeira", pageno = 10, color = "yellow" },
+            { text = "  primeira  ", pageno = 12, color = "red" }, -- duplicate text
+        },
+        default_color = "#0372C6",
+    })
+    assert_eq(#highlights, 2, "extractLocalHighlights filters bookmarks/tmp/dups")
+    assert_eq(highlights[1].text, "Primeira", "extractLocalHighlights sorts by pageno")
+    assert_eq(highlights[1].color, "#D19C00", "extractLocalHighlights maps color")
+    assert_eq(highlights[2].text, "Segunda", "second highlight sorted")
+
+    -- Remote quote normalization & user ownership filter
+    local remote_items = Quotes.extractRemoteQuotes({
+        items = {
+            { id = "q1", editionId = 99, title = "Primeira", text = "Meu comentário", color = "#D19C00", user = { id = "42", username = "me" } },
+            { id = "q2", editionId = 99, title = "De outro", text = "Outro", color = "#0372C6", user = { id = "99", username = "other" } },
+        },
+    })
+    local mine = Quotes.filterUserQuotes(remote_items, { id = "42", username = "me" })
+    assert_eq(#mine, 1, "filterUserQuotes keeps only own quotes")
+    assert_eq(mine[1].id, "q1", "filterUserQuotes matches user.id")
+
+    local annotated = Quotes.annotateLocalHighlights(highlights, {
+        [highlights[2].key] = { skipped = true },
+    }, mine)
+    assert_eq(annotated[1].synced, true, "remote match marks local highlight synced")
+    assert_eq(annotated[1].feed_id, "q1", "remote match attaches feed_id")
+    assert_eq(annotated[2].synced, false, "skipped highlight is not marked synced")
+    assert_eq(annotated[2].skipped, true, "skipped flag preserved")
+
+    -- Settings defaultQuoteColor validation
+    local q_settings = makeMemSettings()
+    q_settings:setTokens(VALID_JWT, VALID_JWT, "42")
+    q_settings:setUser({ id = "42", username = "me" })
+    assert_eq(q_settings:defaultQuoteColor(), "#0372C6", "default quote color is blue")
+    q_settings:setDefaultQuoteColor("#D9005C")
+    assert_eq(q_settings:defaultQuoteColor(), "#D9005C", "valid quote color saved")
+    q_settings:setDefaultQuoteColor("#123456")
+    assert_eq(q_settings:defaultQuoteColor(), "#D9005C", "invalid quote color ignored")
+
+    -- API contract check for all 4 quote endpoints
+    local calls = {}
+    local q_api = Api:new(q_settings, nil, {
+        http_request = function(req)
+            calls[#calls + 1] = req
+            if req.method == "GET" and req.url:find("/quotes", 1, true) then
+                req.sink('{"items":[{"id":"feed-77","editionId":555,"title":"Frase teste","text":"Nota","color":"#D19C00","user":{"id":"42"}}]}')
+                return 1, 200
+            end
+            return 1, 200
+        end,
+        now = function() return 1000 end,
+    })
+
+    local g_resp = q_api:getBookQuotes(555, 2, 10)
+    assert_eq(g_resp ~= nil, true, "getBookQuotes succeeds")
+    assert_eq(calls[#calls].method, "GET", "getBookQuotes uses GET")
+    assert_eq(calls[#calls].url:find("v1/book/555/quotes", 1, true) ~= nil, true, "getBookQuotes path")
+    assert_eq(calls[#calls].url:find("page=2", 1, true) ~= nil and calls[#calls].url:find("limit=10", 1, true) ~= nil, true, "getBookQuotes query params")
+
+    q_api:createBookQuote(555, "Frase", "Obs", "#D19C00")
+    assert_eq(calls[#calls].method, "POST", "createBookQuote uses POST")
+    assert_eq(calls[#calls].url:find("v1/book/quotes", 1, true) ~= nil, true, "createBookQuote path")
+
+    q_api:updateBookQuote("feed-77", 555, "Frase 2", "Obs 2", "#00825D")
+    assert_eq(calls[#calls].method, "PUT", "updateBookQuote uses PUT")
+    assert_eq(calls[#calls].url:find("v1/book/quotes/feed-77", 1, true) ~= nil, true, "updateBookQuote path")
+
+    q_api:deleteBookQuote(555, "feed-77")
+    assert_eq(calls[#calls].method, "DELETE", "deleteBookQuote uses DELETE")
+    assert_eq(calls[#calls].url:find("v1/book/555/quotes/feed-77", 1, true) ~= nil, true, "deleteBookQuote path")
+
+    -- Sync CRUD + fallback ID lookup + offline queue coalescing
+    local q_sync = Sync:new(q_api, q_settings)
+    q_settings:setLink("digest-q", { edition_id = 555, title = "Dom Casmurro" })
+    local c_res = q_sync:createQuote("digest-q", 555, { title = "Frase teste", description = "Nota", color = "#D19C00" })
+    assert_eq(c_res.state, "sent", "createQuote sent online")
+    assert_eq(c_res.feed_id, "feed-77", "createQuote resolves feed_id via GET fallback")
+    local saved_link = q_settings:getLink("digest-q")
+    assert_eq(saved_link.quote_map[c_res.quote_key].feed_id, "feed-77", "quote_map stores feed_id")
+
+    -- Offline create + update merges; offline delete cancels unsent create
+    local off_c = q_sync:createQuote("digest-q", 555, { title = "Offline frase", description = "", color = "#0372C6" }, { offline = true })
+    assert_eq(off_c.state, "queued", "offline createQuote queued")
+    q_sync:updateQuote("digest-q", 555, "tmp", { key = off_c.quote_key, title = "Offline frase edit", description = "Nova nota", color = "#6430F7" }, { offline = true })
+    assert_eq(#q_settings:outbox(), 1, "offline update merges into pending create")
+    assert_eq(q_settings:outbox()[1].quote_description, "Nova nota", "merged quote keeps updated description")
+    q_sync:deleteQuote("digest-q", 555, "tmp", off_c.quote_key, { offline = true })
+    assert_eq(#q_settings:outbox(), 0, "offline delete cancels unsent create")
+
+    -- Flush outbox sends quote_create/update/delete
+    q_sync:createQuote("digest-q", 555, { title = "Fila 1", description = "", color = "#0372C6" }, { offline = true })
+    q_sync:updateQuote("digest-q", 555, "feed-77", { title = "Frase teste", description = "Upd", color = "#00825D" }, { offline = true })
+    q_sync:deleteQuote("digest-q", 555, "feed-88", "k88", { offline = true })
+    local f_res = q_sync:flushOutbox()
+    assert_eq(f_res.sent, 3, "flushOutbox sends all 3 quote operations")
+    assert_eq(f_res.remaining, 0, "outbox empty after flush")
+
+    -- Hub UI renders Quotes button in BookDetail, Quotes page, and quote entries in Queue
+    local d_bb = makeFakeBB()
+    local d_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "book_detail",
+                data = {
+                    book = { edition_id = 555, title = "Dom Casmurro" },
+                    is_linked = true,
+                    local_highlights_count = 3,
+                },
+                callbacks = {
+                    on_detail_quotes = function() end,
+                },
+            },
+        },
+    })
+    d_hub:init()
+    d_hub:paintTo(d_bb, 0, 0)
+    local d_texts = {}
+    for _i, op in ipairs(d_bb._ops) do
+        if op.op == "text" and op.text ~= nil then d_texts[#d_texts + 1] = tostring(op.text) end
+    end
+    assert_eq(table.concat(d_texts, "\n"):find(T(_("Quotes (%1)"), "3"), 1, true) ~= nil, true, "BookDetail renders Quotes button with count")
+
+    local qt_bb = makeFakeBB()
+    local qt_hub = SkoobHub:new({
+        connected = true,
+        page_stack = {
+            {
+                name = "quotes",
+                data = {
+                    edition_id = 555,
+                    tab = "local",
+                    local_items = annotated,
+                    remote_items = mine,
+                },
+            },
+        },
+    })
+    qt_hub:init()
+    qt_hub:paintTo(qt_bb, 0, 0)
+    local qt_texts = {}
+    for _i, op in ipairs(qt_bb._ops) do
+        if op.op == "text" and op.text ~= nil then qt_texts[#qt_texts + 1] = tostring(op.text) end
+    end
+    local qt_joined = table.concat(qt_texts, "\n")
+    assert_eq(qt_joined:find(T(_("Highlights (%1)"), "2"), 1, true) ~= nil, true, "Quotes page renders Highlights tab")
+    assert_eq(qt_joined:find(T(_("Skoob (%1)"), "1"), 1, true) ~= nil, true, "Quotes page renders Skoob tab")
+    assert_eq(qt_joined:find(_("Synced"), 1, true) ~= nil, true, "Quotes page shows Synced badge")
+
+    local q2_bb = makeFakeBB()
+    local q2_hub = SkoobHub:new({
+        connected = true,
+        active_tab = "queue",
+        outbox = { { type = "quote_create", title = "Dom Casmurro", text = "Capitu..." } },
+        pending_count = 1,
+    })
+    q2_hub:init()
+    q2_hub:paintTo(q2_bb, 0, 0)
+    local q2_texts = {}
+    for _i, op in ipairs(q2_bb._ops) do
+        if op.op == "text" and op.text ~= nil then q2_texts[#q2_texts + 1] = tostring(op.text) end
+    end
+    assert_eq(table.concat(q2_texts, "\n"):find("Capitu...", 1, true) ~= nil, true, "Queue renders quote_create entry")
 end)()
 
 print("ALL SKOOB TESTS PASSED")
