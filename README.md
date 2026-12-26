@@ -1,22 +1,26 @@
 <p align="center">
-  <img src="assets/banner-overview.jpg" alt="Skoob.koplugin × KOReader" width="100%" />
+  <img src="assets/banner-v3-launch.png" alt="Skoob.koplugin v3.0.0 × KOReader" width="100%" />
 </p>
 
 <h1 align="center">Skoob.koplugin</h1>
 
 <p align="center">
-  <strong>Seu Skoob direto no KOReader — progresso, estante, metas, metadados e fila offline em uma interface limpa para e-ink.</strong>
+  <strong>Seu Skoob direto no KOReader — estante, citações, datas reais, metas, metadados e fila offline em uma interface limpa para e-ink e telas coloridas.</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/versão-3.0.0-black.svg" alt="Versão 3.0.0" />
-  <img src="https://img.shields.io/badge/plataforma-KOReader-green.svg" alt="KOReader" />
-  <img src="https://img.shields.io/badge/licença-MIT-blue.svg" alt="Licença MIT" />
+  <a href="https://github.com/PedroMachado1/skoob.koplugin/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/versão-3.0.0-1D9BF0.svg" alt="Versão 3.0.0" /></a>
+  <img src="https://img.shields.io/badge/plataforma-KOReader-19A962.svg" alt="KOReader" />
+  <img src="https://img.shields.io/badge/telas-E--ink%20%26%20Color-0372C6.svg" alt="E-ink & Color" />
+  <img src="https://img.shields.io/badge/idioma-PT--BR%20%26%20EN-8B5CF6.svg" alt="PT-BR & EN" />
+  <img src="https://img.shields.io/badge/licença-MIT-F5B301.svg" alt="Licença MIT" />
 </p>
 
 <p align="center">
   <a href="#-português-brasil">Português (BR)</a> •
   <a href="#-english">English</a> •
+  <a href="#-instalação">Instalação</a> •
+  <a href="CHANGELOG.md">Changelog</a> •
   <a href="https://github.com/PedroMachado1/skoob.koplugin/releases">Releases</a>
 </p>
 
@@ -25,27 +29,10 @@
 
 ---
 
-## 🇧🇷 Português (Brasil)
-
-### ✨ O que o plugin faz
-
-- **Estante e Busca:** navegue entre *Lendo*, *Quero ler*, *Lidos*, *Relendo* e *Abandonados* (em grade ou lista), ordene, pesquise por título/ISBN e **abra livros vinculados direto do Hub**.
-- **Sincronização inteligente:** atualiza progresso automaticamente em páginas ou porcentagem, sincroniza **datas reais de leitura** (via `statistics.sqlite3` ou edição manual, inclusive em livros antigos/releituras), protege contra saltos e regressões, aproveita status/nota nativos do KOReader, publica comentários (com spoiler opcional) e funciona offline com fila ordenada.
-- **Metadados e capa do Skoob:** aplica título/subtítulo, autor, sinopse, editora, ano, ISBN, gêneros/idioma e capa direto no sidecar do KOReader — sem alterar o arquivo original — com backup e botão para restaurar originais.
-- **Perfil e Meta Anual:** acompanhamento da meta do ano, Paginômetro, sequência diária, média de notas, avaliações/resenhas, gráfico mensal e top 3 gêneros mais lidos.
-- **Feito para e-ink:** alto contraste, rolagem fluida (swipe, scrollbar e botões físicos), popup rápido dentro do livro, suporte a *night mode*, gesto superior para abrir a central de comandos do KOReader/ZenOS e integração opcional com **Z-Library** (`zlibrary.koplugin`).
-- **Acesso rápido:** ações no Dispatcher (`Abrir Painel`, `Abrir Estante`, `Abrir Perfil`, `Sincronizar`, `Vincular livro`, `Alterar status`) para usar em gestos ou atalhos de launchers como ZenOS e SimpleUI.
-
-### 🖼️ Visual
+## 🖼️ Conheça o visual da v3.0.0
 
 <p align="center">
-  <img src="assets/showcase-01-estante.jpg" alt="Minha Estante no E-reader" width="100%" />
-</p>
-<p align="center">
-  <img src="assets/showcase-02-detalhes.jpg" alt="Detalhes do Livro, Sinopses e Avaliações" width="100%" />
-</p>
-<p align="center">
-  <img src="assets/showcase-03-metas-offline.jpg" alt="Metas, Estatísticas e Fila Offline" width="100%" />
+  <img src="assets/showcase-v3-telas.png" alt="Visão geral das 5 principais telas do Skoob.koplugin v3.0.0" width="100%" />
 </p>
 
 <details>
@@ -63,24 +50,44 @@
   </p>
 </details>
 
+---
+
+## 🇧🇷 Português (Brasil)
+
+### ✨ Funcionalidades completas
+
+| Área | O que você pode fazer |
+| :--- | :--- |
+| **Estante e Busca** | Navegue entre *Lendo*, *Quero ler*, *Lidos*, *Relendo* e *Abandonados* em **grade ou lista**, ordene, filtre, pesquise por título ou ISBN e **abra livros vinculados direto do Hub**. |
+| **Detalhes e Avaliações** | Veja capa, título/subtítulo, autor, editora, ano, ISBN, **tempo estimado de leitura**, sinopse expansível, **nota média com distribuição 5★–1★** e histórico recente com spoiler ocultável. |
+| **Citações ↔ Destaques** | Envie destaques direto do menu de seleção do KOReader (**Citar no Skoob**) com modal de prévia/edição, comentário opcional e as **7 cores oficiais do Skoob** mapeadas da cor do destaque. Gerencie tudo (criar, editar, excluir e envio em lote) na tela **Citações**, com fila offline e auto-envio opcional. |
+| **Sincronização Inteligente** | Atualize progresso em páginas ou porcentagem, sincronize **datas reais de leitura** (extraídas do `statistics.sqlite3` ou editadas manualmente, incluindo releituras e livros antigos), proteja contra saltos e regressões, aproveite status/nota nativos do KOReader (`summary`), publique comentários (com spoiler opcional) e trabalhe **offline com fila ordenada**. |
+| **Metadados e Capas** | Reutilize título/subtítulo, autor, sinopse, editora, ano, ISBN, gêneros/idioma e capa do Skoob no **sidecar do KOReader** (`custom_metadata.lua` + `cover.<ext>`), sem tocar no arquivo original — com backup automático e botão **Restaurar originais**. |
+| **Perfil e Meta Anual** | Acompanhe o progresso da meta do ano, **Paginômetro**, sequência diária, média de notas, avaliações/resenhas do ano, **gráfico mensal** e top 3 gêneros mais lidos. |
+| **Feito para E-ink & Color** | Interface de alto contraste (`paintTo`), rolagem fluida (swipe, scrollbar e botões físicos), popup compacto dentro do livro, paleta azul Skoob em telas coloridas, suporte completo a **modo noturno** e gesto superior para abrir a central do KOReader/ZenOS. |
+| **Integrações & Login** | Integração opcional com **Z-Library** (`zlibrary.koplugin`, modos resultados de busca ou auto-download) e login com senha (contas antigas) ou **link no e-mail + QR Code local** (contas novas). |
+
+#### ⚡ Ações rápidas no Dispatcher
+
+Configure gestos ou atalhos em launchers como **ZenOS** e **SimpleUI**:
+
+- `skoob_open_panel` — Abrir Painel Skoob
+- `skoob_open_shelf` — Abrir Estante
+- `skoob_open_profile` — Abrir Perfil e Meta
+- `skoob_sync_now` — Sincronizar agora
+- `skoob_link_book` — Vincular livro atual
+- `skoob_set_status` — Alterar status de leitura
+
 ### 🆕 Novidades da v3.0.0
 
-- **Auditoria completa e validação ao vivo:** compatibilidade com os schemas reais da API de produção do Skoob (`authors`/`genres` em `{ items }`, `about.items` por `type` para ano/tempo de leitura, `time_since_posted` no histórico e citações próprias via `user.is_my_profile` + `item.text`).
-- **Sincronização, auth e fila mais resilientes:** proteção contra portal cativo, normalização de refresh 403, limpeza de dados ao trocar de conta ou desvincular, proteção contra regressão de `rereading`, eliminação de *poison pills* na fila, `pending_delete` para exclusões offline de citações, preservação de itens adicionados durante o flush e validação estrita de datas/JWT.
-- **Metadados, capas, Z-Library e i18n:** evento `BookMetadataChanged`, gêneros separados por quebra de linha em `keywords`, validação de magic bytes/cabeçalhos nas capas, retry seguro no Z-Library, traduções avaliadas em tempo de renderização (sem cache no `require`) e fallback `conntrack`/`state` no `iptables` do login por link.
-- **Polimento e-ink e testes:** remoção da dupla inversão no modo noturno monocromático (delegado ao KOReader), melhor contraste/espaçamento de cards e barras de avaliação, helpers UTF-8 e 13 novos grupos de testes de regressão.
+Grande atualização de auditoria, compatibilidade ao vivo com a API de produção do Skoob e endurecimento ponta a ponta nos 20 módulos Lua:
 
-### 🆕 Novidades da v2.9.0
+- **Compatibilidade real com a API do Skoob:** leitura correta de `authors`/`genres` em `{ items }`, `about.items` por `type` (`year`, `reading_time`), `time_since_posted` no histórico recente e filtro das suas próprias citações via `user.is_my_profile` + `item.text`.
+- **Sync, autenticação e fila mais resilientes:** proteção contra portal cativo HTML, normalização de refresh `403`, limpeza de dados ao trocar conta/desvincular, proteção contra regressão de `rereading` em `404`, remoção de *poison pills* na fila, `pending_delete` para exclusões offline de citações, preservação de itens adicionados durante o *flush* e validação estrita de datas e JWT.
+- **Metadados, capas, Z-Library e i18n:** evento `BookMetadataChanged`, gêneros separados por quebra de linha em `keywords`, checagem de *magic bytes*/*content-type* nas capas, retry seguro na busca do Z-Library, traduções avaliadas em tempo de renderização (troca de idioma imediata) e fallback `conntrack`/`state` no `iptables` do login por link.
+- **Polimento visual e testes:** correção do modo noturno monocromático (sem dupla inversão — delegado ao KOReader), contraste aprimorado em cards/estrelas/barras de avaliação, helpers UTF-8 e 13 novos grupos de testes de regressão.
 
-- **Citações (destaques ↔ Skoob):** envie destaques direto do menu de seleção do KOReader (**Citar no Skoob**) com modal de prévia/edição, cor do card (7 cores do Skoob mapeadas a partir da cor do destaque) e comentário opcional.
-- **Tela de Citações:** gerencie destaques locais e suas citações publicadas (listar, criar, editar, excluir e envio em lote) em Detalhes do Livro e no Menu do leitor, com fila offline completa.
-- **Configurações de citações:** auto-envio opcional (desligado por padrão, perguntando na primeira vez sobre destaques antigos), inclusão opcional de pág./capítulo e cor padrão configurável.
-
-### 🆕 Novidades da v2.8.0
-
-- **Datas de leitura reais:** extrai início e término direto do `statistics.sqlite3` do KOReader (ignorando reaberturas rápidas) e permite editar datas e releituras em Detalhes, Estante e Menu.
-- **Livros já lidos e antigos:** detecta livros concluídos no KOReader ao vincular/sincronizar, marca como *Lido* com as datas reais (sem criar histórico falso de hoje) e bloqueia *auto-sync* em livros *Lidos*/*Abandonados* (exceto em *Relendo*).
-- **Sync mais seguro:** proteção anti-salto e anti-regressão de progresso (local e remoto), sincronização de status/nota nativos do KOReader (`summary`) e toggles correspondentes no Hub e no Menu.
+> Veja o histórico completo das versões anteriores (incluindo Citações na **v2.9.0** e Datas de leitura reais na **v2.8.0**) no [CHANGELOG.md](CHANGELOG.md).
 
 ### 📦 Instalação
 
@@ -104,37 +111,37 @@
   3. No e-mail do Skoob, **pressione e segure o botão “Acessar minha conta” e copie o link** (não apenas clique).
   4. Cole na página aberta pelo QR Code e toque em **Conectar Kindle** (ou feche o QR e cole manualmente no e-reader).
 
+*(Opcionalmente, ative **Lembrar login** na tela de entrada para preencher seus dados automaticamente.)*
+
 ---
 
 ## 🇺🇸 English
 
-### ✨ Features
+### ✨ Key Features
 
-- **Bookshelf & Search:** browse *Reading*, *Want to read*, *Read*, *Rereading*, and *Abandoned* shelves (grid or list), sort, search by title/ISBN, and **open linked books directly from the Hub**.
-- **Smart Sync & Offline Queue:** auto-sync progress in pages or percentage, sync **real reading dates** (from `statistics.sqlite3` or manual editing, including older books and rereads), guard against jumps and regressions, sync native KOReader status/ratings, post comments (with optional spoiler tag), and queue changes offline in order.
-- **Skoob Metadata & Cover Reuse:** apply title/subtitle, author, synopsis, publisher, year, ISBN, genres/language, and cover to KOReader's sidecar (`custom_metadata.lua` + `cover.<ext>`) without touching the original file — with automatic backup and one-tap restore.
-- **Profile & Annual Goal:** annual reading goal pace, Pagemeter, daily streak, average rating, yearly ratings/reviews, monthly chart, and top 3 genres.
-- **Built for e-ink:** high-contrast direct `paintTo` UI, smooth scrolling, compact reader popup, `night_mode`, top-edge swipe to open KOReader/ZenOS controls, and optional **Z-Library** integration (`zlibrary.koplugin`).
-- **Dispatcher actions:** `skoob_open_panel`, `skoob_open_shelf`, `skoob_open_profile`, `skoob_sync_now`, `skoob_link_book`, `skoob_set_status` — great for gestures and launchers like ZenOS or SimpleUI.
+| Area | What it does |
+| :--- | :--- |
+| **Bookshelf & Search** | Browse *Reading*, *Want to read*, *Read*, *Rereading*, and *Abandoned* shelves in **grid or list** view, sort, search by title/ISBN, and **open linked books directly from the Hub**. |
+| **Book Details & Ratings** | Cover, title/subtitle, author, publisher, year, ISBN, **estimated reading time**, expandable synopsis, **community average rating with 5★–1★ distribution bars**, and recent reading history with tap-to-reveal spoilers. |
+| **Quotes ↔ Highlights** | Send highlights straight from KOReader's `HighlightDialog` (**Quote on Skoob**) with a preview/edit modal, optional comment, and Skoob's **7 official card colors** mapped from your highlight color. Manage local highlights and your posted quotes (list, create, edit, delete, batch send) on the **Quotes** page with offline queue support and opt-in auto-send. |
+| **Smart Sync & Offline Queue** | Auto-sync progress in pages or percentage, sync **real reading dates** (from `statistics.sqlite3` or manual editing, including older books and rereads), anti-jump and anti-regression guards, native KOReader `summary` status/rating sync, comments (with optional spoiler tag), and an ordered **offline queue**. |
+| **Skoob Metadata & Covers** | Apply title/subtitle, author, synopsis, publisher, year, ISBN, genres/language, and cover to KOReader's sidecar (`custom_metadata.lua` + `cover.<ext>`) without modifying the original ebook — with automatic backup and one-tap **Restore originals**. |
+| **Profile & Annual Goal** | Annual reading goal pace, Pagemeter, daily streak, average rating, yearly ratings/reviews, **monthly bar chart**, and top 3 genres. |
+| **E-ink, Color & Night Mode** | Crisp direct `paintTo` UI, smooth scrolling, compact in-reader popup, Skoob blue palette on color screens, clean **night mode** (no monochrome double inversion), and top-edge swipe to open KOReader/ZenOS quick controls. |
+| **Integrations & Sign-in** | Optional **Z-Library** bridge (`zlibrary.koplugin`, search results or auto-download mode), legacy password login, and **passwordless e-mail link + local Wi-Fi QR Code** login. |
+
+#### ⚡ Dispatcher actions
+
+`skoob_open_panel` • `skoob_open_shelf` • `skoob_open_profile` • `skoob_sync_now` • `skoob_link_book` • `skoob_set_status`
 
 ### 🆕 What's new in v3.0.0
 
-- **Full audit & live API verification:** fixed compatibility with real production Skoob API schemas (`authors`/`genres` `{ items }` wrappers, `about.items` lookup by `type` for year/reading time, `time_since_posted` history entries, and own-quote detection via `user.is_my_profile` + `item.text`).
-- **Hardened sync, auth & offline queue:** captive-portal HTML detection, normalized 403 refresh handling, stale state cleanup on account switch/unlink, `rereading` 404 protection, queue poison-pill removal, offline quote `pending_delete` guard, mid-flush append preservation, and strict date/JWT validation.
-- **Metadata, covers, Z-Library & i18n:** `BookMetadataChanged` broadcast, newline-separated `keywords`, image magic-byte/header checks for covers, resilient Z-Library search fallback, lazy translation evaluation at render time, and `conntrack`/`state` `iptables` fallback for link login.
+- **Live production API compatibility:** unpacks `{ items }` wrappers for `authors`/`genres`, reads `about.items` by `type` (`year`, `reading_time`), aligns recent history with `time_since_posted`, and filters own quotes via `user.is_my_profile` + `item.text`.
+- **Hardened sync, auth & offline queue:** captive-portal HTML detection, normalized `403` refresh handling, stale state cleanup on account switch/unlink, `rereading` `404` protection, queue poison-pill removal, offline quote `pending_delete` guard, mid-flush append preservation, and strict date/JWT validation.
+- **Metadata, covers, Z-Library & i18n:** `BookMetadataChanged` broadcast, newline-separated `keywords`, image magic-byte/header validation for covers, resilient Z-Library search fallback, lazy render-time translations, and `conntrack`/`state` `iptables` fallback for link login.
 - **E-ink polish & regression tests:** removed monochrome night-mode double inversion (delegated to KOReader), improved card/rating-bar spacing and contrast, UTF-8 canvas helpers, and 13 new regression test groups.
 
-### 🆕 What's new in v2.9.0
-
-- **Quotes sync (highlights ↔ Skoob):** send highlights straight from KOReader's `HighlightDialog` (**Quote on Skoob**) with a preview/edit dialog, optional comment, and Skoob's 7 card colors mapped from your highlight color.
-- **Quotes page:** manage local highlights and your posted Skoob quotes (list, create, edit, delete, and batch send pending) from Book Details and the Reader Main Menu, with full offline queue support.
-- **Quote settings:** opt-in auto-send for new highlights (off by default, prompting once for existing highlights), optional page/chapter reference, and configurable default card color.
-
-### 🆕 What's new in v2.8.0
-
-- **Reading dates sync:** extracts real start/finish dates from KOReader's `statistics.sqlite3` (ignoring brief accidental opens) and adds manual editing for single reads and rereads in Book Details, Bookshelf, and Main Menu.
-- **Finished & older books flow:** detects already-finished books when linking/syncing, marks them as *Read* with their actual dates (without posting a bogus today history entry), and skips auto-sync on *Read*/*Abandoned* books (except *Rereading*).
-- **Safer general sync:** anti-jump and anti-regression progress guards (local and remote), native KOReader `summary` status/rating sync, and matching Settings toggles in both Hub and Main Menu.
+See [CHANGELOG.md](CHANGELOG.md) for earlier releases (including Quotes in **v2.9.0** and real reading dates in **v2.8.0**).
 
 ### 📦 Install & Sign in
 
